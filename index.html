@@ -219,7 +219,7 @@ button.btn.p{background:var(--pink);color:#fff}
 .tag.ms{background:#f5a623;color:#06222e}.tag.st{background:#7fb6c8;color:#06222e}
 .panel h4:first-child{margin-top:0}
 
-#tsvg{display:block;width:100%;min-width:820px;height:auto}
+#tsvg{display:block;width:100%;min-width:680px;height:auto}
 #tsvg .pan{fill:var(--bg);stroke:var(--line);stroke-width:1.5}
 #tsvg .pan.off{opacity:.3}
 #tsvg .th{font:600 15px "Space Grotesk",Inter,sans-serif;fill:var(--ink)}
@@ -283,21 +283,24 @@ button.btn.p{background:var(--pink);color:#fff}
 #blocks .blkd,#inside .panel,#bench .panel{background:var(--bg)}
 .rg button{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
+nav .wrap>*{flex-shrink:0}
+nav #theme{margin-left:auto}
+
 </style>
 </head>
 <body>
 <nav><div class="wrap">
 <b>KV cache offloading</b>
 <a href="#why">Why</a>
-<a href="#blocks">Building blocks</a>
-<a href="#tiers">Watch the tiers</a>
+<a href="#blocks">Blocks</a>
+<a href="#tiers">Tiers</a>
 <a href="#inside">Inside vLLM</a>
 <a href="#size">Sizing</a>
-<a href="#bench">What a hit saves</a>
+<a href="#bench">Benchmark</a>
 <a href="#router">Routing</a>
 <a href="#config">Config</a>
 <a href="#metrics">Metrics</a>
-<a href="#updown">Upstream and downstream</a>
+<a href="#updown">Up/downstream</a>
 <button class="copy" id="theme" type="button" aria-label="Switch between dark and light">Light</button>
 </div></nav>
 

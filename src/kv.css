@@ -36,7 +36,7 @@
 .tag.ms{background:#f5a623;color:#06222e}.tag.st{background:#7fb6c8;color:#06222e}
 .panel h4:first-child{margin-top:0}
 
-#tsvg{display:block;width:100%;min-width:820px;height:auto}
+#tsvg{display:block;width:100%;min-width:680px;height:auto}
 #tsvg .pan{fill:var(--bg);stroke:var(--line);stroke-width:1.5}
 #tsvg .pan.off{opacity:.3}
 #tsvg .th{font:600 15px "Space Grotesk",Inter,sans-serif;fill:var(--ink)}
@@ -99,3 +99,6 @@
 #blocks .blk button[aria-selected=true]{background:var(--pink)}
 #blocks .blkd,#inside .panel,#bench .panel{background:var(--bg)}
 .rg button{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+nav .wrap>*{flex-shrink:0}
+nav #theme{margin-left:auto}
