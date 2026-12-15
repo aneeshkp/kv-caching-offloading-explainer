@@ -1,0 +1,185 @@
+<body>
+<nav><div class="wrap">
+<b>KV cache offloading</b>
+<a href="#why">Why</a>
+<a href="#blocks">Building blocks</a>
+<a href="#tiers">Watch the tiers</a>
+<a href="#inside">Inside vLLM</a>
+<a href="#size">Sizing</a>
+<a href="#bench">What a hit saves</a>
+<a href="#router">Routing</a>
+<a href="#config">Config</a>
+<a href="#metrics">Metrics</a>
+<a href="#updown">Upstream and downstream</a>
+<button class="copy" id="theme" type="button" aria-label="Switch between dark and light">Light</button>
+</div></nav>
+
+<header class="band"><div class="wrap hero">
+<div>
+<h1>KV cache offloading, explained</h1>
+<p class="lede">Every token an LLM reads leaves behind keys and values (the KV cache). Keeping them lets the next request with the same prefix skip prefill. GPU memory holds only a little of it, so vLLM throws old blocks away and the next long prompt starts from zero.</p>
+<p class="lede" style="margin-top:6px">Offloading keeps copies in CPU memory and on storage, brings them back on a hit, and tells the llm-d Router where they are. This page builds it up one piece at a time, upstream in llm-d and downstream in Open Data Hub.</p>
+<div class="btns"><a class="btn p" href="#tiers">Watch the tiers</a><a class="btn" href="#ranker">Score pods yourself</a><a class="btn" href="https://github.com/llm-d/llm-d/tree/main/guides/tiered-prefix-cache">llm-d guide</a></div>
+</div>
+<svg id="pipe" viewBox="0 0 680 330" role="img" aria-label="KV blocks are stored from GPU memory to CPU memory, cascaded on to storage, and promoted back through CPU to the GPU on a cache hit">
+<rect class="box" x="10" y="40" width="190" height="250" rx="14"/><text x="28" y="68">GPU HBM</text><text class="sm" x="28" y="86">fast, tens of GB</text>
+<rect class="box" x="245" y="40" width="190" height="250" rx="14"/><text x="263" y="68">CPU DRAM</text><text class="sm" x="263" y="86">pinned host memory</text>
+<rect class="box" x="480" y="40" width="190" height="250" rx="14"/><text x="498" y="68">Storage</text><text class="sm" x="498" y="86">NVMe, PVC, object store</text>
+<g id="hblk"></g>
+<path d="M200 140 H245"/><path class="dash" d="M245 200 H200"/><path d="M435 140 H480"/><path class="dash" d="M480 200 H435"/>
+<text class="sm" x="204" y="132">store</text><text class="sm" x="207" y="218">load</text><text class="sm" x="437" y="132">cascade</text><text class="sm" x="437" y="218">promote</text>
+<circle class="dot" r="7" fill="#ff2e7e"><animateMotion dur="6s" repeatCount="indefinite" path="M30 262 H650 V276 H30 Z"/></circle>
+</svg>
+</div></header>
+
+<section class="figs band" aria-label="Key numbers"><div class="wrap">
+<div class="fig"><b>3</b><span>memory tiers: GPU HBM, CPU DRAM, then disk, a shared filesystem or an object store</span></div>
+<div class="fig"><b>16<em>×</em></b><span>how much faster loading cached blocks can be than recomputing them, for long prompts (llm-d docs)</span></div>
+<div class="fig"><b>5.8<em>×</em></b><span>more requests per second for Nemotron-Ultra 253B with CPU plus CephFS tiers, in Red Hat's OpenShift AI 3.5 test</span></div>
+<div class="fig"><b>1<em>·</em>0.8<em>·</em>0.6</b><span>how the llm-d Router weighs a cached block in GPU, CPU and storage</span></div>
+</div></section>
+
+<section class="band" id="why"><div class="wrap">
+<h2>Why offload at all</h2>
+<div class="grid">
+<div class="card"><h3>The cache is valuable</h3><p>Prefill (reading the prompt) is the expensive part of a long request. vLLM's prefix cache keeps computed KV blocks, keyed by a hash of the tokens they cover, so a later request with the same prefix (a system prompt, a document, the earlier turns of a chat) can skip that work.</p></div>
+<div class="card"><h3>GPU memory runs out</h3><p>KV is big: Qwen3-32B needs 256 KiB per token, so one 50,000-token conversation is about 12 GiB. Once running requests need the space, vLLM evicts cached blocks, and when that user comes back the whole prompt is prefilled again.</p></div>
+<div class="card"><h3>Offloading keeps a copy</h3><p>The vLLM <code>OffloadingConnector</code> copies blocks to pinned CPU memory as they are computed, and optionally on to disk or shared storage. On a hit, the blocks come back to the GPU by DMA instead of being recomputed. The router learns which pod holds what, in which tier.</p></div>
+</div>
+<p class="note" style="margin-top:14px">256 KiB per token for Qwen3-32B is from the llm-d tiered prefix cache guide. It follows from 2 (K and V) × 64 layers × 8 KV heads × 128 head dimension × 2 bytes (bf16).</p>
+</div></section>
+
+<section class="band" id="blocks" style="background:var(--card)"><div class="wrap">
+<h2>The building blocks</h2>
+<p>Eight pieces, from the GPU outward. Click each one, in order. Each card says what the piece does, how you turn it on upstream in vLLM and llm-d, and what Open Data Hub (OpenShift AI) does for you.</p>
+<div class="legend"><span><i style="background:#f5a623"></i>vLLM model server</span><span><i style="background:#7fb6c8"></i>storage and other connectors</span><span><i style="background:var(--pink)"></i>llm-d Router</span></div>
+<div class="blk" id="blk" role="tablist" aria-label="Building blocks"></div>
+<div class="blkd" id="blkd" role="tabpanel" aria-live="polite"></div>
+</div></section>
+
+<section class="band" id="tiers"><div class="wrap">
+<h2>Watch the tiers fill up</h2>
+<p>One vLLM pod serves three conversations, A, B and C. Each square is one chunk of KV (one or more GPU blocks, set by <code>block_size</code>). The GPU holds 8 chunks, the CPU tier 12, the storage tier more than this demo needs. Press play, then turn the tiers off to see what changes. Link straight here with <code>#tiers</code>.</p>
+<div class="sbar">
+<button class="btn p" id="tplay" type="button">Play</button>
+<button class="btn" id="tprev" type="button" aria-label="Previous step">Back</button>
+<button class="btn" id="tnext" type="button" aria-label="Next step">Next</button>
+<label class="tg"><input type="checkbox" id="tcpu" checked> CPU tier</label>
+<label class="tg"><input type="checkbox" id="tfs" checked> Storage tier (fs)</label>
+</div>
+<div class="stage"><div class="scroll"><svg id="tsvg" viewBox="0 0 980 360" role="img" aria-label="Animated KV chunks moving between GPU, CPU and storage tiers"></svg></div></div>
+<div class="phases" id="tsteps" role="tablist" aria-label="Steps"></div>
+<div class="narr" id="tnarr" aria-live="polite"></div>
+<p class="note">An illustration of the policy in vLLM's code, with tiny tiers so it fits on screen. GPU eviction frees a finished request's blocks tail first. The CPU tier's LRU policy evicts chunks no running request holds before ones it does, oldest request first, and within a request the tail before the head (<code>vllm/v1/kv_offload/cpu/policies/lru.py</code>).</p>
+</div></section>
+
+<section class="band" id="inside" style="background:var(--card)"><div class="wrap">
+<h2>Inside vLLM: one request</h2>
+<p>The connector has a scheduler side (decides what to load and store) and a worker side (moves bytes). This is the order of calls for one request, from vLLM's <code>vllm/v1/kv_offload/ARCHITECTURE.md</code>.</p>
+<div class="two">
+<ol class="tl">
+<li><b>Request arrives</b><span>The scheduler adds it and the connector's manager learns about it (<code>on_new_request</code>).</span></li>
+<li><b>Look up offloaded hits</b><span>After the GPU prefix cache, <code>get_num_new_matched_tokens</code> asks the offloading manager about the following chunks, one at a time, in order. With tiering, CPU is checked first, then each secondary tier. A chunk found only on storage is reported as pending; the request waits while it is promoted to CPU.</span></li>
+<li><b>Allocate and plan loads</b><span>Once GPU blocks are allocated, the manager pins the CPU chunks (<code>prepare_load</code>) so they cannot be evicted mid-copy.</span></li>
+<li><b>Send the plan to workers</b><span><code>build_connector_meta</code> packs the loads and stores for this step.</span></li>
+<li><b>Copy</b><span>Workers start CPU-to-GPU loads (<code>start_load_kv</code>). Stores for freshly computed blocks are queued and submitted at the start of the next step, so they overlap with compute. An async load finishes when the worker reports it in <code>finished_recving</code>.</span></li>
+<li><b>Step end</b><span><code>update_connector_output</code> and <code>on_step_end</code> mark stores complete. Only then can another request hit those chunks.</span></li>
+</ol>
+<div>
+<div class="panel"><h4>When are blocks stored?</h4><p><code>store_trigger</code> is <code>on_compute</code> by default: every prompt block is copied out as soon as it is computed, not when the GPU evicts it. So by the time the GPU drops a block, the CPU copy is usually already there. <code>on_preemption</code> (CPU spec only) stores only when a request is preempted.</p>
+<h4>Which blocks?</h4><p><code>offload_prompt_only</code> is <code>true</code> by default: prompt blocks are stored, decode blocks are not.</p>
+<h4>Can one request opt out?</h4><p>Yes, experimentally: <code>kv_transfer_params.max_load_tokens</code> caps tokens loaded from offload tiers (0 turns loading off for that request) and <code>max_offload_tokens</code> caps tokens stored.</p>
+<h4>Promotion is all or nothing</h4><p>If the CPU tier cannot take every storage chunk a request needs, that request recomputes them instead of getting part of the prefix.</p></div>
+</div></div>
+</div></section>
+
+<section class="band" id="size"><div class="wrap">
+<h2>How much fits</h2>
+<p>Pick a model and a CPU tier size. The page works out how many tokens fit, how many 50,000-token conversations that is (about the average prompt in Red Hat's benchmark), the value to give the router's CPU index, and what the pod needs.</p>
+<div class="lab">
+<div class="panel" id="szout" aria-live="polite"></div>
+<div class="ctl">
+<label for="szm">Model</label>
+<select id="szm" class="sel"></select>
+<label for="szc" style="margin-top:14px">CPU tier per pod <output id="szcv"></output></label>
+<input type="range" id="szc" min="10" max="1000" step="10" value="300">
+<label for="szs" style="margin-top:14px">Storage tier <output id="szsv"></output></label>
+<input type="range" id="szs" min="0" max="20" step="1" value="1">
+<p class="note" style="margin-top:12px">KV bytes per token = 2 × layers × KV heads × head dimension × 2 bytes (bf16), from each model's published config. FP8 KV cache halves it. With tensor parallelism the tier size is the total across ranks; each rank holds its share of the heads.</p>
+</div></div>
+</div></section>
+
+<section class="band" id="bench" style="background:var(--card)"><div class="wrap">
+<h2>What a hit saves</h2>
+<p>A hit skips prefill for the cached part of the prompt. Whether loading beats recomputing depends on the tier's latency, the model's prefill cost per token and how much of the working set fits. Red Hat measured it on OpenShift AI 3.5 (vLLM 0.24.0, llm-d 0.8.0, H100s) by replaying agentic coding traces with prompts averaging about 50,600 tokens.</p>
+<div class="mode"><div class="seg" role="radiogroup" aria-label="Model" id="bmodel">
+<button type="button" role="radio" aria-checked="true" data-m="nemo">Nemotron-Ultra 253B</button>
+<button type="button" role="radio" aria-checked="false" data-m="qwen">Qwen3.6-35B-A3B</button>
+<button type="button" role="radio" aria-checked="false" data-m="gemma">Gemma 4 31B</button>
+</div></div>
+<div id="bbody"></div>
+<h3 style="margin-top:28px">When does loading beat recomputing?</h3>
+<p>The article compares each model's prefill cost per token with the storage's 99th-percentile read latency. Above the crossover prompt length, reading the chunk back is cheaper than computing it again.</p>
+<table class="diff stack mini"><thead><tr><th>Model</th><th>Prefill cost per token</th><th>Local NVMe (p99 14.1 ms or less)</th><th>CephFS (p99 259 to 451 ms)</th></tr></thead><tbody id="xover"></tbody></table>
+<p class="note" style="margin-top:10px">Source: <a href="https://developers.redhat.com/articles/2026/11/02/benchmarking-tiered-kv-cache-offloading-h100-gpus-openshift-ai-3-5">Benchmarking tiered KV cache offloading on H100 GPUs with OpenShift AI 3.5</a>, Red Hat Developer, November 2026. Their CPU tier was 256 GB for Nemotron and 64 GB for the others, set with a raw <code>--kv-transfer-config</code>. Your numbers will differ; the authors recommend measuring storage p99 and testing with your own traces.</p>
+</div></section>
+
+<section class="band" id="router"><div class="wrap">
+<h2>How the router sees the tiers</h2>
+<p>Offloading helps only if the next request lands on the pod that holds the cache. The llm-d Router has two ways to know where the cache is.</p>
+<div class="two">
+<div class="panel"><span class="tag pk">approximate</span><h3 style="margin-top:8px">Guess from routing history</h3><p>The <code>approx-prefix-cache-producer</code> remembers which prompt blocks (64 tokens each by default) it sent to which pod, in an LRU sized to what the pod can hold. No events from vLLM are needed.</p><p>The llm-d tiered prefix cache guide runs two of them: <code>gpu-prefix-cache-producer</code> sized to HBM (<code>capacityTiers: [hbm]</code>) and <code>cpu-prefix-cache-producer</code> sized to the CPU tier by hand (<code>lruCapacityPerServer: 19200</code>). Each feeds its own <code>prefix-cache-scorer</code>, next to the queue, KV utilization and no-hit LRU scorers.</p></div>
+<div class="panel"><span class="tag up">precise</span><h3 style="margin-top:8px">Listen to KV events</h3><p>vLLM publishes <code>BlockStored</code>, <code>BlockRemoved</code> and <code>AllBlocksCleared</code> over ZMQ, each with a <code>medium</code>: <code>GPU</code>, <code>CPU</code> or <code>STORAGE</code>. The <code>precise-prefix-cache-producer</code> keeps an index of block hash to pod and tier, and scores the longest prefix each pod holds, block by block, with the tier's weight.</p><p>For offloaded blocks to show up, enable events with <code>--kv-events-config</code>, set <code>self_describing_kv_events: true</code> on the connector (otherwise CPU events carry placeholder hashes), and set <code>enable_kv_events: true</code> on an fs or obj tier.</p></div>
+</div>
+<h3 style="margin-top:30px" id="ranker">Score pods yourself</h3>
+<p>A request's prompt is 8 blocks. Click a pod's blocks to say where that pod holds each one. The precise path counts only the unbroken run from block 1, takes the best tier for each block, and divides by the prompt length. That is what <code>prefix-cache-scorer</code> returns with its default <code>matchLengthWeight</code> of 0.</p>
+<div class="presets" id="rpre" role="radiogroup" aria-label="Examples"></div>
+<div class="lab">
+<div class="panel"><div id="rgrid"></div><div class="key"><span><i style="background:var(--pink)"></i>GPU 1.0</span><span><i style="background:#f5a623"></i>CPU 0.8</span><span><i style="background:#7fb6c8"></i>storage 0.6</span><span><i style="background:var(--line)"></i>not cached</span></div></div>
+<div class="panel" id="rout" aria-live="polite"></div>
+</div>
+<p class="note" style="margin-top:10px">Weights are the defaults in <code>pkg/kvcache/backend.go</code> of llm-d/llm-d-router (same in v1.1.0): gpu 1.0, cpu 0.8, cpu_pinned 0.8, storage 0.6, disk 0.6, shared_storage 0.4, external 0.4, object_store 0.2, any other tier 0. vLLM reports fs and obj tiers both as <code>STORAGE</code>, so both count 0.6. The older llm-d-kv-cache library only knew gpu and cpu.</p>
+</div></section>
+
+<section class="band" id="config" style="background:var(--card)"><div class="wrap">
+<h2>Turn it on</h2>
+<p>From the shortest vLLM flag to a full Open Data Hub resource. Every snippet is copied from the project named under it.</p>
+<div class="cfgt" id="cfgt" role="tablist" aria-label="Configurations"></div>
+<div id="cfgd" class="cfgd" role="tabpanel"></div>
+</div></section>
+
+<section class="band" id="metrics"><div class="wrap">
+<h2>Check it is working</h2>
+<p>vLLM exposes these on its <code>/metrics</code> endpoint. The llm-d guide's check sends a burst of requests with a shared prefix, then reads the first four.</p>
+<table class="diff stack"><thead><tr><th>Metric</th><th>What it tells you</th></tr></thead><tbody id="mtab"></tbody></table>
+<h3 style="margin-top:30px">Things that trip people up</h3>
+<div class="grid" id="gotchas"></div>
+</div></section>
+
+<section class="band" id="updown" style="background:var(--card)"><div class="wrap">
+<h2>Upstream and downstream</h2>
+<p>Upstream you write the vLLM flags and router config yourself, usually from the llm-d guide. Downstream, Open Data Hub's <code>LLMInferenceService</code> has a <code>kvCacheOffloading</code> field that writes the vLLM config, sizes shared memory and mounts storage for you.</p>
+<table class="diff stack"><thead><tr><th>Topic</th><th>Upstream llm-d</th><th>Downstream Open Data Hub</th></tr></thead><tbody id="udtab"></tbody></table>
+<p class="note" style="margin-top:10px">Downstream facts are from opendatahub-io/kserve at commit 04f6fb5 (<code>pkg/apis/serving/v1alpha2</code> and <code>pkg/controller/v1alpha2/llmisvc/workload_kvcache.go</code>). I could not confirm which Red Hat OpenShift AI release ships the <code>kvCacheOffloading</code> field; the OpenShift AI 3.5 benchmark above used a raw <code>--kv-transfer-config</code> instead.</p>
+</div></section>
+
+<section class="band" id="sources"><div class="wrap">
+<h2>Sources</h2>
+<div class="grid">
+<div class="card"><h3>vLLM</h3><p><a href="https://github.com/vllm-project/vllm/blob/main/docs/features/kv_offloading_usage.md">KV offloading usage guide</a>, <a href="https://github.com/vllm-project/vllm/blob/main/vllm/v1/kv_offload/ARCHITECTURE.md">kv_offload ARCHITECTURE.md</a>, <code>vllm/config/cache.py</code>, <code>vllm/distributed/kv_events.py</code>, CPU policies <code>lru.py</code> and <code>arc.py</code>. Main at commit 5ad6aec.</p></div>
+<div class="card"><h3>llm-d</h3><p><a href="https://github.com/llm-d/llm-d/blob/main/docs/architecture/kv-management/kv-offloader.md">KV-cache offloading</a>, <a href="https://github.com/llm-d/llm-d/tree/main/guides/tiered-prefix-cache">tiered prefix cache guide</a>, <a href="https://github.com/llm-d/llm-d-router">llm-d-router</a> (<code>pkg/kvcache</code>, prefix producers and scorer), <a href="https://github.com/llm-d/llm-d-kv-cache/tree/main/kv_connectors/pvc_evictor">PVC evictor</a>.</p></div>
+<div class="card"><h3>Open Data Hub and benchmarks</h3><p><a href="https://github.com/opendatahub-io/kserve/tree/master/docs/samples/llmisvc/kv-cache-offloading">opendatahub-io/kserve KV cache offloading sample</a>, <a href="https://developers.redhat.com/articles/2026/11/02/benchmarking-tiered-kv-cache-offloading-h100-gpus-openshift-ai-3-5">Red Hat OpenShift AI 3.5 benchmark</a>, <a href="https://vllm.ai/blog/tiered-kv-offloading">vLLM blog: tiered KV offloading</a>.</p></div>
+</div>
+<h3 style="margin-top:28px">More in this series</h3>
+<div class="btns"><a class="btn" href="https://aneeshkp.github.io/llm-d-router-explainer/">llm-d Router, explained</a><a class="btn" href="https://aneeshkp.github.io/llm-d-batch-gateway-explainer/">llm-d Batch Gateway, explained</a></div>
+</div></section>
+
+<footer class="band"><div class="wrap">
+<div><b>KV cache offloading, explained</b><br><span style="color:#9fc3d0">Researched against vLLM main, llm-d main, llm-d-router v1.1.0 and main, and opendatahub-io/kserve, December 2026. Animations are illustrations; flags, defaults and YAML are from the projects.</span></div>
+<div><a href="https://github.com/vllm-project/vllm">vLLM</a> · <a href="https://github.com/llm-d/llm-d">llm-d</a> · <a href="https://github.com/llm-d/llm-d-router">llm-d-router</a> · <a href="https://github.com/opendatahub-io/kserve">opendatahub-io/kserve</a> · <a href="https://github.com/aneeshkp/kv-caching-offloading-explainer">page source</a></div>
+</div></footer>
+<script>
+{{JS}}
+</script>
+</body>
+</html>

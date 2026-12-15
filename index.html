@@ -1,0 +1,976 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KV cache offloading, explained</title>
+<meta name="description" content="How llm-d and vLLM keep KV cache beyond GPU memory: the OffloadingConnector, CPU and storage tiers, eviction and promotion, KV events, and how the llm-d Router scores cache hits in each tier. Upstream llm-d and downstream Open Data Hub.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://aneeshkp.github.io/kv-caching-offloading-explainer/">
+<meta property="og:title" content="KV cache offloading, explained">
+<meta property="og:description" content="Watch KV blocks move between GPU, CPU and storage as memory fills, see what a cache hit saves, and score pods across tiers the way the llm-d Router does. Upstream llm-d and downstream Open Data Hub, built up one block at a time.">
+<meta property="og:image" content="https://aneeshkp.github.io/kv-caching-offloading-explainer/og-image.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Three memory tiers, GPU HBM, CPU DRAM and storage, with KV cache blocks moving between them">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="KV cache offloading, explained">
+<meta name="twitter:description" content="vLLM OffloadingConnector, CPU and storage tiers, KV events and tier-aware llm-d routing, step by step.">
+<meta name="twitter:image" content="https://aneeshkp.github.io/kv-caching-offloading-explainer/og-image.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+
+:root{color-scheme:light dark;--bg:light-dark(#dff1f7,#06222e);--ink:light-dark(#06222e,#dff1f7);--soft:light-dark(#3d5a66,#9fc3d0);--card:light-dark(#ffffff,#0b3242);--line:light-dark(#b5d6e1,#1d4a5c);--pink:#ff2e7e;--deep:#06222e;--ice:#dff1f7;--code:light-dark(#06222e,#031820)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;font-weight:700;line-height:1.08;margin:0}
+h1{font-size:clamp(38px,6vw,64px);letter-spacing:-.02em}
+h2{font-size:clamp(28px,3.6vw,42px);margin-bottom:14px}
+h3{font-size:20px;font-weight:500;margin-bottom:6px}
+p{margin:0 0 12px;max-width:68ch}
+a{color:inherit}
+.band{padding-block:clamp(32px,5vw,72px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+nav{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;gap:18px;align-items:center;padding:12px max(5vw,16px);overflow-x:auto}
+nav b{font-family:"Space Grotesk";font-size:18px;white-space:nowrap}
+nav a{text-decoration:none;color:var(--soft);white-space:nowrap;font-size:15px}
+nav a:hover{color:var(--pink)}
+.hero{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(20px,4vw,56px);align-items:center}
+.lede{font-size:clamp(17px,1.6vw,20px);color:var(--soft);margin-top:18px}
+.btns{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 18px;border-radius:10px;text-decoration:none;font-weight:600;border:2px solid var(--ink)}
+.btn.p{background:var(--pink);border-color:var(--pink);color:#fff}
+.btn:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid var(--pink);outline-offset:2px}
+#pipe{width:100%;height:auto;display:block}
+#pipe .box{fill:var(--card);stroke:var(--line);stroke-width:1.5}
+#pipe .hot{fill:var(--pink);stroke:none}
+#pipe .ink{fill:var(--ink)}
+#pipe text{font:500 13px Inter,sans-serif;fill:var(--ink)}
+#pipe .sm{font-size:11px;fill:var(--soft)}
+#pipe .w{fill:#fff}
+#pipe path{fill:none;stroke:var(--soft);stroke-width:1.6}
+#pipe .dash{stroke-dasharray:5 5}
+.figs{background:var(--deep);color:var(--ice)}
+.figs .wrap{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:24px}
+.fig b{display:block;font:700 clamp(34px,5vw,58px)/1 "Space Grotesk",sans-serif}
+.fig b em{font-style:normal;color:var(--pink)}
+.fig span{color:#9fc3d0;font-size:15px}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin-top:22px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px}
+.card p{color:var(--soft);margin:0;font-size:15.5px}
+.lab{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,4fr);gap:28px;margin-top:20px;align-items:start}
+#sim{width:100%;height:300px;display:block;background:var(--bg);border:1px solid var(--line);border-radius:14px}
+.ctl label{display:flex;justify-content:space-between;font-weight:600;font-size:15px}
+.ctl output{font-family:"Space Grotesk";color:var(--pink)}
+.sl[hidden]{display:none}
+.presets{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:18px}
+.presets button{min-height:64px;padding:10px 12px;border-radius:12px;border:2px solid var(--line);background:var(--bg);color:var(--ink);text-align:left;font:600 15px Inter;cursor:pointer}
+.presets button small{display:block;font-weight:400;color:var(--soft);font-size:13px;margin-top:2px}
+.presets button[aria-checked=true]{border-color:var(--pink);background:var(--pink);color:#fff}
+.presets button[aria-checked=true] small{color:#ffe0ec}
+.why{margin-top:14px;font-size:16px}
+.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:14px}
+.tiles div{background:var(--bg);border-radius:12px;padding:12px 14px}
+.tiles b{display:block;font:700 28px/1.1 "Space Grotesk",sans-serif}
+.tiles span{font-size:13.5px;color:var(--soft)}
+.ctl pre{font-size:12.5px}
+.gpath{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch;margin-top:10px}
+.gpath div{flex:1 1 150px;background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-size:14.5px}
+.gpath div b{display:block;font-family:"Space Grotesk";font-weight:500;font-size:16px;margin-bottom:2px}
+.gpath div span{color:var(--soft)}
+@media(max-width:860px){.presets{grid-template-columns:repeat(2,minmax(0,1fr))}}
+input[type=range]{width:100%;height:44px;accent-color:var(--pink)}
+.note{font-size:13.5px;color:var(--soft)}
+.key{display:flex;flex-wrap:wrap;gap:14px;font-size:14px;margin-top:10px;color:var(--soft)}
+.key i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.states{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:18px}
+.st{padding:10px 14px;border-radius:999px;background:var(--card);border:1px solid var(--line);font-weight:600;font-size:15px}
+.st.end{background:var(--pink);border-color:var(--pink);color:#fff}
+.arr{color:var(--soft)}
+.side{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.side .st{font-weight:500;font-size:14px}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px;margin-top:20px}
+.codehead{display:flex;justify-content:space-between;align-items:center;margin:16px 0 6px}
+.codehead span{font-weight:600}
+button.copy{min-height:36px;padding:0 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:500 14px Inter;cursor:pointer}
+pre{background:var(--code);color:#dff1f7;border-radius:12px;padding:16px;margin:0;overflow-x:auto;font:13.5px/1.55 "JetBrains Mono",ui-monospace,monospace}
+code{overflow-wrap:anywhere}
+.chain{display:flex;flex-direction:column;gap:6px;margin:14px 0}
+.chain div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;font-size:15px}
+.chain div:last-child{background:var(--pink);color:#fff;border-color:var(--pink)}
+.chain small{display:block;color:var(--soft);font-size:13px}
+.chain div:last-child small{color:#ffe0ec}
+.diff{width:100%;border-collapse:collapse;margin-top:16px;font-size:15px}
+.diff th,.diff td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+.diff th{font-family:"Space Grotesk";font-weight:500}
+footer{background:var(--deep);color:var(--ice)}
+footer .wrap{display:flex;flex-wrap:wrap;gap:12px 28px;justify-content:space-between}
+footer a{color:var(--ice)}
+@media(max-width:860px){.hero,.lab,.two{grid-template-columns:minmax(0,1fr)}.grid{grid-template-columns:minmax(0,1fr)}.figs .wrap{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--soft)}.stack td:empty{display:none}}
+@media(prefers-reduced-motion:reduce){#pipe .dot{display:none}}
+
+.qref{display:grid;grid-template-columns:minmax(0,6fr) minmax(0,5fr);gap:28px;margin-top:20px;align-items:start}
+#full{max-height:780px;overflow:auto}
+.gates td:first-child{white-space:nowrap}
+.gates td:nth-child(2){color:var(--soft)}
+@media(max-width:860px){.qref{grid-template-columns:minmax(0,1fr)}}
+.sbar{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;margin-top:18px}
+button.btn{background:transparent;color:var(--ink);font:600 16px Inter,sans-serif;cursor:pointer}
+button.btn.p{background:var(--pink);color:#fff}
+.tg{display:inline-flex;gap:8px;align-items:center;min-height:44px;font-size:15px;cursor:pointer}
+.tg input{width:20px;height:20px;accent-color:var(--pink)}
+.stage{margin-top:16px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px}
+.scroll{overflow-x:auto}
+#scene{display:block;width:100%;min-width:780px;height:auto}
+#scene .pan{fill:var(--bg);stroke:var(--line);stroke-width:1.5}
+#scene .lane{fill:var(--card);stroke:var(--line)}
+#scene .t{font:500 13px Inter,sans-serif;fill:var(--ink)}
+#scene .ts{font:400 11.5px Inter,sans-serif;fill:var(--soft)}
+#scene .th{font:600 14px Inter,sans-serif;fill:var(--ink)}
+#scene .big{font:700 30px 'Space Grotesk',sans-serif;fill:var(--ink)}
+#scene .qd{fill:var(--line);transition:fill .3s}
+#scene .qd.on{fill:var(--pink)}
+#scene .qd.rt{fill:#f5a623}
+#scene .gate{fill:var(--ink);transition:opacity .3s}
+#scene .gate.open{fill:var(--pink)}
+#scene .id{fill:#7fb6c8;transition:opacity .2s}
+#scene .bd{fill:var(--pink);transition:opacity .2s}
+#scene .sat{fill:var(--soft)}
+#scene .sat.hot{fill:var(--pink)}
+#scene .sl0{fill:var(--line)}
+#scene .sl0.si{fill:#7fb6c8}
+#scene .sl0.sb{fill:var(--pink)}
+#scene .pill{fill:var(--line)}
+#scene .pill.in_progress,#scene .pill.finalizing{fill:#7fb6c8}
+#scene .pill.completed{fill:var(--pink)}
+#scene .pill.expired{fill:#f5a623}
+#scene .pillt{font:600 13px Inter,sans-serif;fill:#06222e}
+#scene .pill.completed+.pillt{fill:#fff}
+#scene .xx{stroke:var(--pink);stroke-width:4;fill:none;transition:opacity .3s}
+#scene .arr2{stroke:var(--soft);stroke-width:1.5;fill:none;stroke-dasharray:3 4}
+#scene .toast{font:600 13px Inter,sans-serif;fill:var(--ink)}
+#scene .pk{fill:var(--pink)}#scene .rk{fill:#f5a623}#scene .ek{fill:var(--ink)}#scene .ck{fill:#7fb6c8}
+.phases{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.phases button{min-height:40px;padding:6px 12px;border-radius:999px;border:1.5px solid var(--line);background:var(--bg);color:var(--ink);font:500 14px Inter,sans-serif;cursor:pointer}
+.phases button[aria-selected=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.narr{margin-top:12px;min-height:150px}
+.narr p{margin-top:6px;max-width:78ch}
+
+.odh{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:24px;margin-top:16px;align-items:start}
+.odhmap{display:flex;flex-direction:column;gap:0}
+.odhmap button{position:relative;text-align:left;min-height:56px;padding:10px 14px;margin-bottom:18px;border-radius:12px;border:2px solid var(--line);background:var(--card);color:var(--ink);font:600 15px Inter,sans-serif;cursor:pointer}
+.odhmap button:not(:nth-last-child(-n+2))::after{content:"";position:absolute;left:24px;bottom:-20px;width:2px;height:18px;background:var(--soft)}
+.odhmap button:nth-last-child(2){margin-bottom:28px}
+.odhmap button small{display:block;font-weight:400;font-size:13px;color:var(--soft)}
+.odhmap .on-you{border-style:dashed}
+.odhmap .on-run{border-color:var(--pink)}
+.odhmap .on-dep{background:var(--bg)}
+.odhmap button[aria-selected=true]{background:var(--pink);border-color:var(--pink);color:#fff}
+.odhmap button[aria-selected=true] small{color:#ffe0ec}
+.odhd{position:sticky;top:70px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px;min-height:320px}
+.odhd h3{margin-top:6px}.odhd h4{margin-top:12px;font-size:14px;color:var(--soft)}
+.odhd ul{margin:4px 0 0 18px;padding:0}.odhd pre{margin-top:10px}
+.otag{display:inline-block;font-size:12px;font-weight:600;padding:2px 10px;border-radius:999px;background:var(--bg);color:var(--soft)}
+@media(max-width:860px){.odh{grid-template-columns:minmax(0,1fr)}.odhd{position:static}}
+.seg{display:inline-flex;border:2px solid var(--ink);border-radius:12px;overflow:hidden}
+.seg button{min-height:44px;padding:0 16px;border:0;background:transparent;color:var(--ink);font:600 15px Inter,sans-serif;cursor:pointer}
+.seg button[aria-checked=true]{background:var(--ink);color:var(--bg)}
+
+.blk{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:20px}
+.blk button{position:relative;text-align:left;min-height:96px;padding:14px 14px 12px 52px;border-radius:14px;border:2px solid var(--line);background:var(--card);color:var(--ink);font:600 16px Inter,sans-serif;cursor:pointer}
+.blk button i{position:absolute;left:14px;top:14px;width:28px;height:28px;border-radius:50%;background:var(--bg);color:var(--ink);font:700 14px/28px "Space Grotesk",sans-serif;text-align:center;font-style:normal}
+.blk button small{display:block;font-weight:400;color:var(--soft);font-size:13px;margin-top:4px}
+.blk button em{display:inline-block;font-style:normal;font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;margin-top:6px;background:var(--bg);color:var(--soft)}
+.blk button[aria-selected=true]{border-color:var(--pink);background:var(--pink);color:#fff}
+.blk button[aria-selected=true] small{color:#ffe0ec}
+.blk button[aria-selected=true] i{background:#fff;color:var(--pink)}
+.blkd{margin-top:16px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px 22px}
+.blkd .two{margin-top:8px}
+.blkd h4,.panel h4{margin:10px 0 2px;font:600 13px Inter,sans-serif;color:var(--soft);text-transform:uppercase;letter-spacing:.04em}
+.blkd p,.panel p{font-size:15.5px}
+.tag{display:inline-block;font-size:12px;font-weight:600;padding:2px 10px;border-radius:999px;background:var(--bg);color:var(--soft);margin-right:6px}
+.tag.up{background:#7fb6c8;color:#06222e}.tag.dn{background:#f5a623;color:#06222e}.tag.pk{background:var(--pink);color:#fff}
+@media(max-width:980px){.blk{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:520px){.blk{grid-template-columns:minmax(0,1fr)}}
+
+.panel{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px}
+.tl{list-style:none;margin:12px 0 0;padding:0;counter-reset:tl}
+.tl li{position:relative;padding:0 0 14px 40px;counter-increment:tl;font-size:15px}
+.tl li::before{content:counter(tl);position:absolute;left:0;top:0;width:26px;height:26px;border-radius:50%;background:var(--bg);border:1.5px solid var(--line);font:700 13px/24px "Space Grotesk";text-align:center}
+.tl li::after{content:"";position:absolute;left:12.5px;top:28px;bottom:2px;width:1.5px;background:var(--line)}
+.tl li:last-child::after{display:none}
+.tl li b{display:block;font-family:"Space Grotesk";font-weight:500;font-size:16px}
+.tl li span{color:var(--soft)}
+.tl li.hot::before{background:var(--pink);border-color:var(--pink);color:#fff}
+.mini{font-size:14px}
+.mini td,.mini th{padding:7px 10px}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:13.5px;color:var(--soft);margin-top:8px}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+/* KV offloading page */
+#hblk rect{stroke:none}
+.blk button.ms i{box-shadow:inset 0 0 0 3px #f5a623}
+.blk button.st i{box-shadow:inset 0 0 0 3px #7fb6c8}
+.blk button.pk i{box-shadow:inset 0 0 0 3px var(--pink)}
+.tag.ms{background:#f5a623;color:#06222e}.tag.st{background:#7fb6c8;color:#06222e}
+.panel h4:first-child{margin-top:0}
+
+#tsvg{display:block;width:100%;min-width:820px;height:auto}
+#tsvg .pan{fill:var(--bg);stroke:var(--line);stroke-width:1.5}
+#tsvg .pan.off{opacity:.3}
+#tsvg .th{font:600 15px "Space Grotesk",Inter,sans-serif;fill:var(--ink)}
+#tsvg .ts{font:400 12px Inter,sans-serif;fill:var(--soft)}
+#tsvg .slot{fill:none;stroke:var(--line);stroke-width:1;stroke-dasharray:3 3}
+#tsvg .ch{transition:transform .7s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#tsvg .ch rect{stroke:transparent;stroke-width:2.5}
+#tsvg .ch.hit rect{stroke:var(--ink)}
+#tsvg .ch text{font:600 12px Inter,sans-serif;fill:#06222e;pointer-events:none}
+#tsvg .ch.A text{fill:#fff}
+#tsvg .ch.gone{opacity:0}
+#tsvg .req{fill:var(--card);stroke:var(--line);stroke-width:1.5}
+#tsvg .req.on{fill:var(--pink);stroke:var(--pink)}
+#tsvg .req.on+text{fill:#fff}
+#tsvg .ar{fill:none;stroke:var(--soft);stroke-width:1.5;stroke-dasharray:4 4}
+#tsvg .stat{font:500 13.5px Inter,sans-serif;fill:var(--ink)}
+@media(prefers-reduced-motion:reduce){#tsvg .ch{transition:none}}
+.narr h3{margin-top:4px}
+.narr .ev{font:13px/1.5 "JetBrains Mono",ui-monospace,monospace;color:var(--soft);margin-top:8px}
+
+.sel{width:100%;min-height:44px;margin-top:6px;padding:0 10px;border-radius:10px;border:1.5px solid var(--line);background:var(--card);color:var(--ink);font:500 15px Inter,sans-serif}
+.ctl input[type=range]{width:100%;margin-top:6px;accent-color:var(--pink)}
+.out{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.out div{background:var(--bg);border-radius:12px;padding:12px 14px}
+.out b{display:block;font:700 26px/1.1 "Space Grotesk",sans-serif}
+.out span{color:var(--soft);font-size:14px}
+
+.bars{margin-top:18px;display:flex;flex-direction:column;gap:10px}
+.bar{display:grid;grid-template-columns:150px minmax(0,1fr);gap:12px;align-items:center;font-size:15px}
+.bar .tr{background:var(--bg);border-radius:8px;height:34px;position:relative;overflow:hidden}
+.bar .fl{height:100%;background:#7fb6c8;border-radius:8px;transition:width .6s}
+.bar.base .fl{background:var(--line)}
+.bar.best .fl{background:var(--pink)}
+.bar .v{position:absolute;left:10px;top:0;line-height:34px;font-weight:600;color:var(--ink)}
+@media(max-width:600px){.bar{grid-template-columns:minmax(0,1fr)}}
+
+.rg{display:grid;grid-template-columns:70px repeat(8,minmax(0,1fr));gap:6px;align-items:center;margin-bottom:8px}
+.rg .hd{font:500 12px Inter,sans-serif;color:var(--soft);text-align:center}
+.rg b{font:600 15px "Space Grotesk",sans-serif}
+.rg button{min-height:44px;border-radius:8px;border:2px solid transparent;cursor:pointer;font:600 11px Inter,sans-serif;color:#06222e;padding:0}
+.rg button.t0{background:var(--bg);border-color:var(--line);color:var(--soft)}
+.rg button.t1{color:#fff}
+.rg button.dead{opacity:.45}
+.rk{display:flex;flex-direction:column;gap:10px}
+.rk .row{background:var(--bg);border-radius:12px;padding:10px 14px;border:2px solid transparent}
+.rk .row.win{border-color:var(--pink)}
+.rk .row b{font:600 17px "Space Grotesk",sans-serif}
+.rk .row span{color:var(--soft);font-size:14px;display:block}
+.rk .tr{background:var(--card);border-radius:6px;height:10px;margin-top:6px;overflow:hidden}
+.rk .fl{height:100%;background:var(--pink);transition:width .4s}
+
+.cfgt{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:18px}
+.cfgt button{min-height:56px;padding:8px 12px;border-radius:12px;border:2px solid var(--line);background:var(--bg);color:var(--ink);text-align:left;font:600 15px Inter;cursor:pointer}
+.cfgt button[aria-selected=true]{border-color:var(--pink);background:var(--pink);color:#fff}
+.cfgd{margin-top:16px;background:var(--bg);border:1px solid var(--line);border-radius:16px;padding:18px 20px}
+@media(max-width:980px){.cfgt{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.grid .card h3{font-size:18px}
+#gotchas .card p code{font-size:14px}
+#blocks .blk button{background:var(--bg)}
+#blocks .blk button[aria-selected=true]{background:var(--pink)}
+#blocks .blkd,#inside .panel,#bench .panel{background:var(--bg)}
+.rg button{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+</style>
+</head>
+<body>
+<nav><div class="wrap">
+<b>KV cache offloading</b>
+<a href="#why">Why</a>
+<a href="#blocks">Building blocks</a>
+<a href="#tiers">Watch the tiers</a>
+<a href="#inside">Inside vLLM</a>
+<a href="#size">Sizing</a>
+<a href="#bench">What a hit saves</a>
+<a href="#router">Routing</a>
+<a href="#config">Config</a>
+<a href="#metrics">Metrics</a>
+<a href="#updown">Upstream and downstream</a>
+<button class="copy" id="theme" type="button" aria-label="Switch between dark and light">Light</button>
+</div></nav>
+
+<header class="band"><div class="wrap hero">
+<div>
+<h1>KV cache offloading, explained</h1>
+<p class="lede">Every token an LLM reads leaves behind keys and values (the KV cache). Keeping them lets the next request with the same prefix skip prefill. GPU memory holds only a little of it, so vLLM throws old blocks away and the next long prompt starts from zero.</p>
+<p class="lede" style="margin-top:6px">Offloading keeps copies in CPU memory and on storage, brings them back on a hit, and tells the llm-d Router where they are. This page builds it up one piece at a time, upstream in llm-d and downstream in Open Data Hub.</p>
+<div class="btns"><a class="btn p" href="#tiers">Watch the tiers</a><a class="btn" href="#ranker">Score pods yourself</a><a class="btn" href="https://github.com/llm-d/llm-d/tree/main/guides/tiered-prefix-cache">llm-d guide</a></div>
+</div>
+<svg id="pipe" viewBox="0 0 680 330" role="img" aria-label="KV blocks are stored from GPU memory to CPU memory, cascaded on to storage, and promoted back through CPU to the GPU on a cache hit">
+<rect class="box" x="10" y="40" width="190" height="250" rx="14"/><text x="28" y="68">GPU HBM</text><text class="sm" x="28" y="86">fast, tens of GB</text>
+<rect class="box" x="245" y="40" width="190" height="250" rx="14"/><text x="263" y="68">CPU DRAM</text><text class="sm" x="263" y="86">pinned host memory</text>
+<rect class="box" x="480" y="40" width="190" height="250" rx="14"/><text x="498" y="68">Storage</text><text class="sm" x="498" y="86">NVMe, PVC, object store</text>
+<g id="hblk"></g>
+<path d="M200 140 H245"/><path class="dash" d="M245 200 H200"/><path d="M435 140 H480"/><path class="dash" d="M480 200 H435"/>
+<text class="sm" x="204" y="132">store</text><text class="sm" x="207" y="218">load</text><text class="sm" x="437" y="132">cascade</text><text class="sm" x="437" y="218">promote</text>
+<circle class="dot" r="7" fill="#ff2e7e"><animateMotion dur="6s" repeatCount="indefinite" path="M30 262 H650 V276 H30 Z"/></circle>
+</svg>
+</div></header>
+
+<section class="figs band" aria-label="Key numbers"><div class="wrap">
+<div class="fig"><b>3</b><span>memory tiers: GPU HBM, CPU DRAM, then disk, a shared filesystem or an object store</span></div>
+<div class="fig"><b>16<em>×</em></b><span>how much faster loading cached blocks can be than recomputing them, for long prompts (llm-d docs)</span></div>
+<div class="fig"><b>5.8<em>×</em></b><span>more requests per second for Nemotron-Ultra 253B with CPU plus CephFS tiers, in Red Hat's OpenShift AI 3.5 test</span></div>
+<div class="fig"><b>1<em>·</em>0.8<em>·</em>0.6</b><span>how the llm-d Router weighs a cached block in GPU, CPU and storage</span></div>
+</div></section>
+
+<section class="band" id="why"><div class="wrap">
+<h2>Why offload at all</h2>
+<div class="grid">
+<div class="card"><h3>The cache is valuable</h3><p>Prefill (reading the prompt) is the expensive part of a long request. vLLM's prefix cache keeps computed KV blocks, keyed by a hash of the tokens they cover, so a later request with the same prefix (a system prompt, a document, the earlier turns of a chat) can skip that work.</p></div>
+<div class="card"><h3>GPU memory runs out</h3><p>KV is big: Qwen3-32B needs 256 KiB per token, so one 50,000-token conversation is about 12 GiB. Once running requests need the space, vLLM evicts cached blocks, and when that user comes back the whole prompt is prefilled again.</p></div>
+<div class="card"><h3>Offloading keeps a copy</h3><p>The vLLM <code>OffloadingConnector</code> copies blocks to pinned CPU memory as they are computed, and optionally on to disk or shared storage. On a hit, the blocks come back to the GPU by DMA instead of being recomputed. The router learns which pod holds what, in which tier.</p></div>
+</div>
+<p class="note" style="margin-top:14px">256 KiB per token for Qwen3-32B is from the llm-d tiered prefix cache guide. It follows from 2 (K and V) × 64 layers × 8 KV heads × 128 head dimension × 2 bytes (bf16).</p>
+</div></section>
+
+<section class="band" id="blocks" style="background:var(--card)"><div class="wrap">
+<h2>The building blocks</h2>
+<p>Eight pieces, from the GPU outward. Click each one, in order. Each card says what the piece does, how you turn it on upstream in vLLM and llm-d, and what Open Data Hub (OpenShift AI) does for you.</p>
+<div class="legend"><span><i style="background:#f5a623"></i>vLLM model server</span><span><i style="background:#7fb6c8"></i>storage and other connectors</span><span><i style="background:var(--pink)"></i>llm-d Router</span></div>
+<div class="blk" id="blk" role="tablist" aria-label="Building blocks"></div>
+<div class="blkd" id="blkd" role="tabpanel" aria-live="polite"></div>
+</div></section>
+
+<section class="band" id="tiers"><div class="wrap">
+<h2>Watch the tiers fill up</h2>
+<p>One vLLM pod serves three conversations, A, B and C. Each square is one chunk of KV (one or more GPU blocks, set by <code>block_size</code>). The GPU holds 8 chunks, the CPU tier 12, the storage tier more than this demo needs. Press play, then turn the tiers off to see what changes. Link straight here with <code>#tiers</code>.</p>
+<div class="sbar">
+<button class="btn p" id="tplay" type="button">Play</button>
+<button class="btn" id="tprev" type="button" aria-label="Previous step">Back</button>
+<button class="btn" id="tnext" type="button" aria-label="Next step">Next</button>
+<label class="tg"><input type="checkbox" id="tcpu" checked> CPU tier</label>
+<label class="tg"><input type="checkbox" id="tfs" checked> Storage tier (fs)</label>
+</div>
+<div class="stage"><div class="scroll"><svg id="tsvg" viewBox="0 0 980 360" role="img" aria-label="Animated KV chunks moving between GPU, CPU and storage tiers"></svg></div></div>
+<div class="phases" id="tsteps" role="tablist" aria-label="Steps"></div>
+<div class="narr" id="tnarr" aria-live="polite"></div>
+<p class="note">An illustration of the policy in vLLM's code, with tiny tiers so it fits on screen. GPU eviction frees a finished request's blocks tail first. The CPU tier's LRU policy evicts chunks no running request holds before ones it does, oldest request first, and within a request the tail before the head (<code>vllm/v1/kv_offload/cpu/policies/lru.py</code>).</p>
+</div></section>
+
+<section class="band" id="inside" style="background:var(--card)"><div class="wrap">
+<h2>Inside vLLM: one request</h2>
+<p>The connector has a scheduler side (decides what to load and store) and a worker side (moves bytes). This is the order of calls for one request, from vLLM's <code>vllm/v1/kv_offload/ARCHITECTURE.md</code>.</p>
+<div class="two">
+<ol class="tl">
+<li><b>Request arrives</b><span>The scheduler adds it and the connector's manager learns about it (<code>on_new_request</code>).</span></li>
+<li><b>Look up offloaded hits</b><span>After the GPU prefix cache, <code>get_num_new_matched_tokens</code> asks the offloading manager about the following chunks, one at a time, in order. With tiering, CPU is checked first, then each secondary tier. A chunk found only on storage is reported as pending; the request waits while it is promoted to CPU.</span></li>
+<li><b>Allocate and plan loads</b><span>Once GPU blocks are allocated, the manager pins the CPU chunks (<code>prepare_load</code>) so they cannot be evicted mid-copy.</span></li>
+<li><b>Send the plan to workers</b><span><code>build_connector_meta</code> packs the loads and stores for this step.</span></li>
+<li><b>Copy</b><span>Workers start CPU-to-GPU loads (<code>start_load_kv</code>). Stores for freshly computed blocks are queued and submitted at the start of the next step, so they overlap with compute. An async load finishes when the worker reports it in <code>finished_recving</code>.</span></li>
+<li><b>Step end</b><span><code>update_connector_output</code> and <code>on_step_end</code> mark stores complete. Only then can another request hit those chunks.</span></li>
+</ol>
+<div>
+<div class="panel"><h4>When are blocks stored?</h4><p><code>store_trigger</code> is <code>on_compute</code> by default: every prompt block is copied out as soon as it is computed, not when the GPU evicts it. So by the time the GPU drops a block, the CPU copy is usually already there. <code>on_preemption</code> (CPU spec only) stores only when a request is preempted.</p>
+<h4>Which blocks?</h4><p><code>offload_prompt_only</code> is <code>true</code> by default: prompt blocks are stored, decode blocks are not.</p>
+<h4>Can one request opt out?</h4><p>Yes, experimentally: <code>kv_transfer_params.max_load_tokens</code> caps tokens loaded from offload tiers (0 turns loading off for that request) and <code>max_offload_tokens</code> caps tokens stored.</p>
+<h4>Promotion is all or nothing</h4><p>If the CPU tier cannot take every storage chunk a request needs, that request recomputes them instead of getting part of the prefix.</p></div>
+</div></div>
+</div></section>
+
+<section class="band" id="size"><div class="wrap">
+<h2>How much fits</h2>
+<p>Pick a model and a CPU tier size. The page works out how many tokens fit, how many 50,000-token conversations that is (about the average prompt in Red Hat's benchmark), the value to give the router's CPU index, and what the pod needs.</p>
+<div class="lab">
+<div class="panel" id="szout" aria-live="polite"></div>
+<div class="ctl">
+<label for="szm">Model</label>
+<select id="szm" class="sel"></select>
+<label for="szc" style="margin-top:14px">CPU tier per pod <output id="szcv"></output></label>
+<input type="range" id="szc" min="10" max="1000" step="10" value="300">
+<label for="szs" style="margin-top:14px">Storage tier <output id="szsv"></output></label>
+<input type="range" id="szs" min="0" max="20" step="1" value="1">
+<p class="note" style="margin-top:12px">KV bytes per token = 2 × layers × KV heads × head dimension × 2 bytes (bf16), from each model's published config. FP8 KV cache halves it. With tensor parallelism the tier size is the total across ranks; each rank holds its share of the heads.</p>
+</div></div>
+</div></section>
+
+<section class="band" id="bench" style="background:var(--card)"><div class="wrap">
+<h2>What a hit saves</h2>
+<p>A hit skips prefill for the cached part of the prompt. Whether loading beats recomputing depends on the tier's latency, the model's prefill cost per token and how much of the working set fits. Red Hat measured it on OpenShift AI 3.5 (vLLM 0.24.0, llm-d 0.8.0, H100s) by replaying agentic coding traces with prompts averaging about 50,600 tokens.</p>
+<div class="mode"><div class="seg" role="radiogroup" aria-label="Model" id="bmodel">
+<button type="button" role="radio" aria-checked="true" data-m="nemo">Nemotron-Ultra 253B</button>
+<button type="button" role="radio" aria-checked="false" data-m="qwen">Qwen3.6-35B-A3B</button>
+<button type="button" role="radio" aria-checked="false" data-m="gemma">Gemma 4 31B</button>
+</div></div>
+<div id="bbody"></div>
+<h3 style="margin-top:28px">When does loading beat recomputing?</h3>
+<p>The article compares each model's prefill cost per token with the storage's 99th-percentile read latency. Above the crossover prompt length, reading the chunk back is cheaper than computing it again.</p>
+<table class="diff stack mini"><thead><tr><th>Model</th><th>Prefill cost per token</th><th>Local NVMe (p99 14.1 ms or less)</th><th>CephFS (p99 259 to 451 ms)</th></tr></thead><tbody id="xover"></tbody></table>
+<p class="note" style="margin-top:10px">Source: <a href="https://developers.redhat.com/articles/2026/11/02/benchmarking-tiered-kv-cache-offloading-h100-gpus-openshift-ai-3-5">Benchmarking tiered KV cache offloading on H100 GPUs with OpenShift AI 3.5</a>, Red Hat Developer, November 2026. Their CPU tier was 256 GB for Nemotron and 64 GB for the others, set with a raw <code>--kv-transfer-config</code>. Your numbers will differ; the authors recommend measuring storage p99 and testing with your own traces.</p>
+</div></section>
+
+<section class="band" id="router"><div class="wrap">
+<h2>How the router sees the tiers</h2>
+<p>Offloading helps only if the next request lands on the pod that holds the cache. The llm-d Router has two ways to know where the cache is.</p>
+<div class="two">
+<div class="panel"><span class="tag pk">approximate</span><h3 style="margin-top:8px">Guess from routing history</h3><p>The <code>approx-prefix-cache-producer</code> remembers which prompt blocks (64 tokens each by default) it sent to which pod, in an LRU sized to what the pod can hold. No events from vLLM are needed.</p><p>The llm-d tiered prefix cache guide runs two of them: <code>gpu-prefix-cache-producer</code> sized to HBM (<code>capacityTiers: [hbm]</code>) and <code>cpu-prefix-cache-producer</code> sized to the CPU tier by hand (<code>lruCapacityPerServer: 19200</code>). Each feeds its own <code>prefix-cache-scorer</code>, next to the queue, KV utilization and no-hit LRU scorers.</p></div>
+<div class="panel"><span class="tag up">precise</span><h3 style="margin-top:8px">Listen to KV events</h3><p>vLLM publishes <code>BlockStored</code>, <code>BlockRemoved</code> and <code>AllBlocksCleared</code> over ZMQ, each with a <code>medium</code>: <code>GPU</code>, <code>CPU</code> or <code>STORAGE</code>. The <code>precise-prefix-cache-producer</code> keeps an index of block hash to pod and tier, and scores the longest prefix each pod holds, block by block, with the tier's weight.</p><p>For offloaded blocks to show up, enable events with <code>--kv-events-config</code>, set <code>self_describing_kv_events: true</code> on the connector (otherwise CPU events carry placeholder hashes), and set <code>enable_kv_events: true</code> on an fs or obj tier.</p></div>
+</div>
+<h3 style="margin-top:30px" id="ranker">Score pods yourself</h3>
+<p>A request's prompt is 8 blocks. Click a pod's blocks to say where that pod holds each one. The precise path counts only the unbroken run from block 1, takes the best tier for each block, and divides by the prompt length. That is what <code>prefix-cache-scorer</code> returns with its default <code>matchLengthWeight</code> of 0.</p>
+<div class="presets" id="rpre" role="radiogroup" aria-label="Examples"></div>
+<div class="lab">
+<div class="panel"><div id="rgrid"></div><div class="key"><span><i style="background:var(--pink)"></i>GPU 1.0</span><span><i style="background:#f5a623"></i>CPU 0.8</span><span><i style="background:#7fb6c8"></i>storage 0.6</span><span><i style="background:var(--line)"></i>not cached</span></div></div>
+<div class="panel" id="rout" aria-live="polite"></div>
+</div>
+<p class="note" style="margin-top:10px">Weights are the defaults in <code>pkg/kvcache/backend.go</code> of llm-d/llm-d-router (same in v1.1.0): gpu 1.0, cpu 0.8, cpu_pinned 0.8, storage 0.6, disk 0.6, shared_storage 0.4, external 0.4, object_store 0.2, any other tier 0. vLLM reports fs and obj tiers both as <code>STORAGE</code>, so both count 0.6. The older llm-d-kv-cache library only knew gpu and cpu.</p>
+</div></section>
+
+<section class="band" id="config" style="background:var(--card)"><div class="wrap">
+<h2>Turn it on</h2>
+<p>From the shortest vLLM flag to a full Open Data Hub resource. Every snippet is copied from the project named under it.</p>
+<div class="cfgt" id="cfgt" role="tablist" aria-label="Configurations"></div>
+<div id="cfgd" class="cfgd" role="tabpanel"></div>
+</div></section>
+
+<section class="band" id="metrics"><div class="wrap">
+<h2>Check it is working</h2>
+<p>vLLM exposes these on its <code>/metrics</code> endpoint. The llm-d guide's check sends a burst of requests with a shared prefix, then reads the first four.</p>
+<table class="diff stack"><thead><tr><th>Metric</th><th>What it tells you</th></tr></thead><tbody id="mtab"></tbody></table>
+<h3 style="margin-top:30px">Things that trip people up</h3>
+<div class="grid" id="gotchas"></div>
+</div></section>
+
+<section class="band" id="updown" style="background:var(--card)"><div class="wrap">
+<h2>Upstream and downstream</h2>
+<p>Upstream you write the vLLM flags and router config yourself, usually from the llm-d guide. Downstream, Open Data Hub's <code>LLMInferenceService</code> has a <code>kvCacheOffloading</code> field that writes the vLLM config, sizes shared memory and mounts storage for you.</p>
+<table class="diff stack"><thead><tr><th>Topic</th><th>Upstream llm-d</th><th>Downstream Open Data Hub</th></tr></thead><tbody id="udtab"></tbody></table>
+<p class="note" style="margin-top:10px">Downstream facts are from opendatahub-io/kserve at commit 04f6fb5 (<code>pkg/apis/serving/v1alpha2</code> and <code>pkg/controller/v1alpha2/llmisvc/workload_kvcache.go</code>). I could not confirm which Red Hat OpenShift AI release ships the <code>kvCacheOffloading</code> field; the OpenShift AI 3.5 benchmark above used a raw <code>--kv-transfer-config</code> instead.</p>
+</div></section>
+
+<section class="band" id="sources"><div class="wrap">
+<h2>Sources</h2>
+<div class="grid">
+<div class="card"><h3>vLLM</h3><p><a href="https://github.com/vllm-project/vllm/blob/main/docs/features/kv_offloading_usage.md">KV offloading usage guide</a>, <a href="https://github.com/vllm-project/vllm/blob/main/vllm/v1/kv_offload/ARCHITECTURE.md">kv_offload ARCHITECTURE.md</a>, <code>vllm/config/cache.py</code>, <code>vllm/distributed/kv_events.py</code>, CPU policies <code>lru.py</code> and <code>arc.py</code>. Main at commit 5ad6aec.</p></div>
+<div class="card"><h3>llm-d</h3><p><a href="https://github.com/llm-d/llm-d/blob/main/docs/architecture/kv-management/kv-offloader.md">KV-cache offloading</a>, <a href="https://github.com/llm-d/llm-d/tree/main/guides/tiered-prefix-cache">tiered prefix cache guide</a>, <a href="https://github.com/llm-d/llm-d-router">llm-d-router</a> (<code>pkg/kvcache</code>, prefix producers and scorer), <a href="https://github.com/llm-d/llm-d-kv-cache/tree/main/kv_connectors/pvc_evictor">PVC evictor</a>.</p></div>
+<div class="card"><h3>Open Data Hub and benchmarks</h3><p><a href="https://github.com/opendatahub-io/kserve/tree/master/docs/samples/llmisvc/kv-cache-offloading">opendatahub-io/kserve KV cache offloading sample</a>, <a href="https://developers.redhat.com/articles/2026/11/02/benchmarking-tiered-kv-cache-offloading-h100-gpus-openshift-ai-3-5">Red Hat OpenShift AI 3.5 benchmark</a>, <a href="https://vllm.ai/blog/tiered-kv-offloading">vLLM blog: tiered KV offloading</a>.</p></div>
+</div>
+<h3 style="margin-top:28px">More in this series</h3>
+<div class="btns"><a class="btn" href="https://aneeshkp.github.io/llm-d-router-explainer/">llm-d Router, explained</a><a class="btn" href="https://aneeshkp.github.io/llm-d-batch-gateway-explainer/">llm-d Batch Gateway, explained</a></div>
+</div></section>
+
+<footer class="band"><div class="wrap">
+<div><b>KV cache offloading, explained</b><br><span style="color:#9fc3d0">Researched against vLLM main, llm-d main, llm-d-router v1.1.0 and main, and opendatahub-io/kserve, December 2026. Animations are illustrations; flags, defaults and YAML are from the projects.</span></div>
+<div><a href="https://github.com/vllm-project/vllm">vLLM</a> · <a href="https://github.com/llm-d/llm-d">llm-d</a> · <a href="https://github.com/llm-d/llm-d-router">llm-d-router</a> · <a href="https://github.com/opendatahub-io/kserve">opendatahub-io/kserve</a> · <a href="https://github.com/aneeshkp/kv-caching-offloading-explainer">page source</a></div>
+</div></footer>
+<script>
+{
+/* All facts below are from the sources named in each entry. */
+const BLOCKS=[
+{name:'GPU KV cache',sub:'paged blocks in HBM',layer:'ms',lt:'vLLM',
+ what:'vLLM keeps each request\'s keys and values in fixed-size blocks in GPU memory. With prefix caching (on by default in vLLM V1), every full block gets a hash that chains the parent block\'s hash, the block\'s tokens and extra keys such as a LoRA name or image id. Two requests that start with the same tokens produce the same hashes, so the second one reuses the blocks. When a request finishes, its blocks stay cached but evictable, and the GPU frees them when new requests need room.',
+ up:'Nothing to turn on. GPU cache size comes from <code>--gpu-memory-utilization</code> and the model; <code>--block-size</code> sets tokens per block.',
+ dn:'The same vLLM inside the <code>LLMInferenceService</code> pods. Offloading is added on top of this, never instead of it.',
+ yt:'How a block key is formed (simplified)',yaml:`block 0: hash(NONE_HASH, tokens[0:B],   extra_keys)
+block 1: hash(block0,    tokens[B:2B],  extra_keys)
+block 2: hash(block1,    tokens[2B:3B], extra_keys)
+...
+# B = block size in tokens. NONE_HASH is a fixed seed,
+# so identical prompts give identical keys on every pod.`},
+{name:'KV connector API',sub:'the plug-in point',layer:'ms',lt:'vLLM',
+ what:'vLLM\'s KV connector interface lets a plugin load KV into GPU blocks before a step and save KV out after it. You pick a connector with <code>--kv-transfer-config</code>. Offloading uses <code>kv_role: kv_both</code> because the same pod both stores and loads. Two shortcut flags do the same for simple cases: <code>--kv-offloading-size</code> (GiB, the total across tensor-parallel ranks) and <code>--kv-offloading-backend</code> (<code>native</code> or <code>lmcache</code>).',
+ up:'Set the flag or the JSON on <code>vllm serve</code>. The llm-d guides use the full JSON.',
+ dn:'The ODH controller writes the JSON for you and puts it in the <code>KSERVE_KV_TRANSFER_ARGS</code> environment variable of the main container.',
+ yt:'Shortcut flags (vllm/config/cache.py)',yaml:`vllm serve Qwen/Qwen3-32B \\
+  --tensor-parallel-size 2 \\
+  --kv-offloading-size 300 \\
+  --kv-offloading-backend native
+# 300 GiB in total, split across the 2 TP ranks.
+# native -> OffloadingConnector, lmcache -> LMCacheMPConnector`},
+{name:'CPU tier',sub:'OffloadingConnector, CPUOffloadingSpec',layer:'ms',lt:'vLLM',
+ what:'The default spec. Completed prompt blocks are copied by DMA (<code>cudaMemcpyAsync</code>) into pinned host memory as soon as they are computed, overlapping with the next step. On a hit, chunks are copied back into GPU blocks. When the tier is full, the LRU policy (or ARC) evicts. <code>cpu_bytes_to_use</code> is required and is the total across workers.',
+ up:'The llm-d guide gives Qwen3-32B on 2 × H100 a 300 GiB CPU tier per pod, about 3.8 times its HBM KV cache. The tier lives in <code>/dev/shm</code>, so the pod asks for 360Gi of memory with a 400Gi limit.',
+ dn:'<code>spec.kvCacheOffloading.cpu: "10Gi"</code> becomes <code>cpu_bytes_to_use</code>. The controller grows <code>/dev/shm</code> by 120% of that value (annotation <code>internal.serving.kserve.io/kv-cache-shm-percent-of-cpu</code>). You still set the container memory limit yourself.',
+ yt:'llm-d guide, native CPU (patch-vllm.yaml)',yaml:`--kv-transfer-config '{"kv_connector":"OffloadingConnector",
+  "kv_role":"kv_both",
+  "kv_connector_extra_config":{"cpu_bytes_to_use":322122547200}}'
+# 322122547200 bytes = 300 GiB
+resources:
+  requests: {memory: 360Gi}
+  limits:   {memory: 400Gi}`},
+{name:'Storage tiers',sub:'TieringOffloadingSpec',layer:'st',lt:'storage',
+ what:'CPU stays the primary tier and the only one that touches the GPU. Secondary tiers sit behind it: <code>fs</code> (any POSIX filesystem: local NVMe, NFS, CephFS, Lustre), <code>obj</code> (S3, Azure Blob or Infinia through NIXL), <code>p2p</code> (pull from another pod\'s CPU tier) or your own. A chunk stored to CPU is cascaded to each secondary tier. A chunk found only on storage is first promoted to CPU, then loaded to the GPU. Files are named by block hash, so pods that share a volume share the cache.',
+ up:'The guide\'s <code>VARIANT=fs</code> uses a 100 GiB CPU tier and an RWX PVC at <code>/mnt/files-storage</code> with 16 read and 16 write threads and 256-token blocks. The fs tier never deletes files; run the PVC evictor or let the storage system clean up.',
+ dn:'<code>secondary: [{fileSystem: {emptyDir: {size}}}]</code> or <code>{pvc: {spec}}</code> (one PVC per pod) or <code>{pvc: {ref: {name, path}}}</code> (an existing PVC, RWX to share across replicas). Only filesystem tiers so far. The controller adds a PVC evictor for PVC tiers.',
+ yt:'llm-d guide, VARIANT=fs (patch-vllm.yaml)',yaml:`{"kv_connector":"OffloadingConnector","kv_role":"kv_both",
+ "kv_connector_extra_config":{
+   "spec_name":"TieringOffloadingSpec",
+   "cpu_bytes_to_use":107374182400,
+   "block_size":256,
+   "secondary_tiers":[{"type":"fs",
+     "root_dir":"/mnt/files-storage",
+     "n_read_threads":16,"n_write_threads":16}]}}
+env: PYTHONHASHSEED=42`},
+{name:'Other connectors',sub:'LMCache and Mooncake Store',layer:'st',lt:'storage',
+ what:'Instead of vLLM\'s native connector you can plug in LMCache (its own CPU and storage backends) or Mooncake Store (a distributed KV pool over RDMA with a master service that evicts at a 95% high watermark). Mooncake runs embedded, with each vLLM pod contributing memory, or as a standalone store with clients owning DRAM and SSD.',
+ up:'The tiered guide supports <code>CONNECTOR=native</code> (default), <code>lmcache-connector</code> and <code>mooncake-store</code>. llm-d recommends native first and Mooncake when cross-pod sharing matters and RDMA is available.',
+ dn:'<code>kvCacheOffloading</code> always configures vLLM\'s native <code>OffloadingConnector</code>. Another connector means passing your own vLLM arguments in the pod template.',
+ yt:'llm-d guide, LMCache CPU (patch-vllm.yaml)',yaml:`- "--kv-transfer-config"
+- '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}'
+env:
+- {name: LMCACHE_MAX_LOCAL_CPU_SIZE, value: "100.0"}
+- {name: PYTHONHASHSEED, value: "123"}
+resources: {limits: {memory: 500Gi}}`},
+{name:'KV events',sub:'telling the outside world',layer:'ms',lt:'vLLM',
+ what:'With <code>--kv-events-config</code>, vLLM publishes <code>BlockStored</code>, <code>BlockRemoved</code> and <code>AllBlocksCleared</code> over ZMQ. Each event has a <code>medium</code>: <code>GPU</code>, <code>CPU</code> or <code>STORAGE</code>. Offloaded CPU events carry real block hashes only with <code>self_describing_kv_events: true</code>. The fs and obj tiers publish <code>STORAGE</code> events only with <code>enable_kv_events: true</code>, and can add <code>locality</code> (<code>LOCAL</code> or <code>REMOTE</code>).',
+ up:'Needed only for the router\'s precise path. The P2P sharing guide turns all of it on.',
+ dn:'The default ODH router config uses the approximate path, so offloading does not need events there.',
+ yt:'llm-d P2P guide (patch-vllm.yaml)',yaml:`--kv-transfer-config '{"kv_connector":"OffloadingConnector",
+  "kv_role":"kv_both","kv_connector_extra_config":{
+  "spec_name":"TieringOffloadingSpec",
+  "cpu_bytes_to_use":94489280512,
+  "offload_prompt_only":false,
+  "self_describing_kv_events":true,
+  "secondary_tiers":[{"type":"p2p","host":"$(POD_IP)","port":7777}]}}'
+--kv-events-config '{"enable_kv_cache_events":true,
+  "publisher":"zmq","endpoint":"$(KV_EVENTS_ENDPOINT)",
+  "topic":"kv@openai/gpt-oss-120b"}'`},
+{name:'Prefix index',sub:'where the router keeps track',layer:'pk',lt:'llm-d Router',
+ what:'The router keeps a map from block hash to the pods (and tiers) that hold it. The approximate producer fills it from its own routing decisions, with an LRU per pod sized to that pod\'s capacity (default 64-token blocks, 31,250 blocks per server, auto-tuned from what the model server reports). The precise producer fills it from KV events, in memory, cost-aware or in Redis/Valkey, with optional speculative entries (2 s TTL) for requests just routed.',
+ up:'Pick a producer in <code>EndpointPickerConfig</code>. The tiered guide runs two approximate producers, one per tier.',
+ dn:'ODH\'s default router config uses <code>approx-prefix-cache-producer</code>, unchanged when you turn offloading on.',
+ yt:'llm-d tiered guide, router values (trimmed)',yaml:`- type: approx-prefix-cache-producer
+  name: gpu-prefix-cache-producer
+  parameters:
+    capacityTiers: [hbm]
+- type: approx-prefix-cache-producer
+  name: cpu-prefix-cache-producer
+  parameters:
+    autoTune: false
+    # 300 GiB / (64 tokens x 256 KiB) = 19200
+    lruCapacityPerServer: 19200`},
+{name:'Tier-aware scoring',sub:'prefix-cache-scorer',layer:'pk',lt:'llm-d Router',
+ what:'The scorer turns a pod\'s match into a number between 0 and 1: matched blocks divided by prompt blocks, optionally blended with a match-length term. On the precise path the matched count is already weighted by tier, so a prefix held in CPU scores 0.8 of the same prefix in GPU. With the approximate two-producer setup, the GPU and CPU scorers each add their own score.',
+ up:'Add one <code>prefix-cache-scorer</code> per producer to the scheduling profile, next to queue and KV utilization scorers. Tier weights are set in <code>kvCacheBackendConfigs</code>.',
+ dn:'ODH routes with <code>prefix-cache-affinity-filter</code> and <code>token-load-scorer</code> by default; a custom router config can add tier scorers.',
+ yt:'Tier weights (precise producer, P2P guide)',yaml:`- type: precise-prefix-cache-producer
+  parameters:
+    indexerConfig:
+      kvCacheBackendConfigs:
+      - name: gpu
+        weight: 1.0
+      - name: cpu
+        weight: 0.9   # default is 0.8
+    tokenProcessorConfig:
+      blockSizeTokens: 64`}
+];
+
+/* models for the sizing calculator: KV bytes per token at bf16 = 2*L*H_kv*D*2 */
+const MODELS=[
+ {id:'qwen3-32b',name:'Qwen3-32B',l:64,h:8,d:128},
+ {id:'llama31-8b',name:'Llama 3.1 8B',l:32,h:8,d:128},
+ {id:'llama31-70b',name:'Llama 3.1 70B',l:80,h:8,d:128},
+ {id:'qwen25-7b',name:'Qwen2.5-7B (ODH sample)',l:28,h:4,d:128}
+];
+
+/* Red Hat OpenShift AI 3.5 benchmark, single replica unless noted */
+const BENCH={
+ nemo:{name:'Nemotron-Ultra-253B FP8',hw:'8 × H100, one replica, 256 GB CPU tier',
+  rows:[['No offload',0.13,'1×'],['CPU',0.44,'3.3×'],['CPU + local NVMe',0.76,'5.7×'],['CPU + CephFS',0.77,'5.8×']],
+  ttft:'Mean time to first token fell from 59.7 s with no offload to 9.6 s with CPU plus NVMe or CephFS.',
+  note:'The model\'s KV working set did not fit in the CPU tier, so the storage tier added most of the gain. With 2 replicas on CephFS: 1.17 req/s and 1.8 s mean TTFT.'},
+ qwen:{name:'Qwen3.6-35B-A3B (MoE)',hw:'2 × H100, one replica, 64 GB CPU tier',
+  rows:[['No offload',0.58,'1×'],['CPU',1.17,'2×'],['CPU + local NVMe',1.29,''],['CPU + CephFS',1.28,'']],
+  ttft:'Mean time to first token fell from 34.1 s to 15.4 s with the CPU tier alone.',
+  note:'The working set mostly fit in CPU, so CPU gave most of the gain. With 2 replicas on CephFS the cache hit rate stayed at 75 to 79%, while CPU only fell from 73% to 63% at concurrency 128.'},
+ gemma:{name:'Gemma 4 31B',hw:'2 × H100, one replica, 64 GB CPU tier',
+  rows:[['No offload',0.06,'1×'],['CPU',0.12,'2×'],['CPU + local NVMe',0.18,'3×'],['CPU + CephFS',0.18,'3.1×']],
+  ttft:'Mean time to first token was 27.5 s with no offload and 3.3 s with CPU plus CephFS.',
+  note:'The authors say GPU memory allocation limited Gemma, so right-sizing it comes first. Gemma 4 with the native connector also needs --no-disable-hybrid-kv-cache-manager (llm-d docs).'}
+};
+const XOVER=[['Nemotron-Ultra-253B','0.20 ms','71 tokens','2,255 tokens'],['Qwen3.6-35B-A3B','0.13 ms','18 tokens','1,992 tokens'],['Gemma 4 31B','0.17 ms','83 tokens','2,653 tokens']];
+
+/* router scorer presets: each pod = 8 cells, 0 none, 1 gpu, 2 cpu, 3 storage */
+const TIERS=[{n:'not cached',w:0,c:'var(--line)'},{n:'GPU',w:1.0,c:'var(--pink)'},{n:'CPU',w:0.8,c:'#f5a623'},{n:'storage',w:0.6,c:'#7fb6c8'}];
+const RPRESETS=[
+ {name:'GPU vs CPU',sub:'same prefix, two tiers',pods:[[1,1,1,1,0,0,0,0],[2,2,2,2,2,2,2,2],[0,0,0,0,0,0,0,0]]},
+ {name:'Long storage hit',sub:'depth beats speed',pods:[[1,1,0,0,0,0,0,0],[3,3,3,3,3,3,3,3],[2,2,2,0,0,0,0,0]]},
+ {name:'Broken chain',sub:'a gap stops the match',pods:[[1,1,0,1,1,1,1,1],[2,2,2,2,0,0,0,0],[0,1,1,1,1,1,1,1]]},
+ {name:'Mixed tiers',sub:'best tier per block',pods:[[1,1,2,2,3,3,0,0],[2,2,2,2,2,2,0,0],[1,1,1,1,0,0,0,0]]}
+];
+
+const CONFIGS=[
+{id:'flag',name:'vLLM: two flags',src:'vllm/config/cache.py and vllm/config/vllm.py',
+ text:'The quickest way to try it. <code>--kv-offloading-size</code> is in GiB and is the total across tensor-parallel ranks (the llm-d docs say GB; the code multiplies by 2<sup>30</sup>). <code>native</code> maps to <code>OffloadingConnector</code>, <code>lmcache</code> to <code>LMCacheMPConnector</code>.',
+ code:`vllm serve Qwen/Qwen3-32B \\
+  --tensor-parallel-size 2 \\
+  --kv-offloading-size 300 \\
+  --kv-offloading-backend native`},
+{id:'cpu',name:'vLLM: CPU tier JSON',src:'vLLM docs/features/kv_offloading_usage.md',
+ text:'The full form. Only <code>cpu_bytes_to_use</code> is required. Defaults: <code>eviction_policy</code> lru, <code>store_trigger</code> on_compute, <code>offload_prompt_only</code> true, <code>block_size</code> the GPU block size (must be a multiple of it), <code>blocks_per_chunk</code> 1, <code>store_threshold</code> 0, <code>max_tracker_size</code> 64000, <code>async_init</code> false, <code>self_describing_kv_events</code> false.',
+ code:`vllm serve <model> \\
+  --kv-transfer-config '{
+    "kv_connector": "OffloadingConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "block_size": 64,
+      "cpu_bytes_to_use": 1000000000
+    }
+  }'`},
+{id:'fs',name:'vLLM: CPU + filesystem',src:'vLLM docs/features/kv_offloading_usage.md',
+ text:'Secondary tiers are listed in order; tier 0 is checked before tier 1. fs defaults: 16 read and 16 write threads, <code>access_mode</code> readwrite (use <code>read</code> for a pod that only loads), <code>enable_kv_events</code> false. Files go under <code>root_dir/&lt;model&gt;_&lt;digest&gt;_r&lt;rank&gt;/…/&lt;hash&gt;.bin</code>. Secondary tiers are not supported on multi-node engines.',
+ code:`vllm serve <model> \\
+  --kv-transfer-config '{
+    "kv_connector": "OffloadingConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "spec_name": "TieringOffloadingSpec",
+      "cpu_bytes_to_use": 10737418240,
+      "block_size": 16,
+      "eviction_policy": "lru",
+      "secondary_tiers": [
+        {
+          "type": "fs",
+          "root_dir": "/mnt/kv_cache",
+          "n_read_threads": 32,
+          "n_write_threads": 16
+        }
+      ]
+    }
+  }'`},
+{id:'obj',name:'vLLM: CPU + object store',src:'vLLM docs/features/kv_offloading_usage.md',
+ text:'<code>client</code> is <code>nixl-obj</code> (S3-compatible, default), <code>nixl-azure-blob</code> or <code>nixl-infinia</code>. <code>store_config</code> needs <code>bucket</code> and <code>endpoint_override</code>; empty credentials fall back to the AWS SDK chain, so workload identity works. <code>io_threads</code> defaults to 4. The tier checks the bucket at startup and fails fast if it cannot reach it.',
+ code:`"secondary_tiers": [
+  {
+    "type": "obj",
+    "store_config": {
+      "bucket": "kv",
+      "endpoint_override": "s3.example:9000"
+    }
+  }
+]
+# client defaults to nixl-obj; scheme defaults to http`},
+{id:'guide',name:'llm-d tiered guide',src:'llm-d/llm-d guides/tiered-prefix-cache',
+ text:'Qwen3-32B, 2 replicas, TP=2 on H100. Choose <code>CONNECTOR</code> (native, lmcache-connector, mooncake-store) and <code>VARIANT</code> (cpu or fs). When you change the tier size, change the pod memory and the router\'s <code>lruCapacityPerServer</code> too: CPU tier bytes per pod ÷ (64 × KV bytes per token). vLLM releases up to v0.32.0 do not report the CPU tier size to the router, which is why it is set by hand.',
+ code:`# Router: two approximate producers, two prefix scorers
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: queue-scorer
+  - pluginRef: kv-cache-utilization-scorer
+  - pluginRef: gpu-prefix-cache-scorer
+  - pluginRef: cpu-prefix-cache-scorer
+  - pluginRef: no-hit-lru-scorer
+
+# lruCapacityPerServer by overlay (Qwen3-32B)
+# native, cpu:  300 GiB -> 19200
+# native, fs:   100 GiB ->  6400`},
+{id:'moon',name:'Mooncake Store',src:'llm-d guides/tiered-prefix-cache, CONNECTOR=mooncake-store',
+ text:'Needs RDMA (<code>rdma/ib</code>) for production speed. Embedded mode: each vLLM pod contributes <code>global_segment_size</code> to the shared pool. The Mooncake master evicts when the pool reaches 95% (<code>eviction_high_watermark_ratio</code>), freeing 5% at a time.',
+ code:`--kv-transfer-config '{"kv_connector":"MooncakeStoreConnector",
+  "kv_role":"kv_both"}'
+env:
+- {name: MOONCAKE_CONFIG_PATH, value: /etc/mooncake/mooncake_config.json}
+- {name: PYTHONHASHSEED, value: "0"}
+# mooncake_config.json
+{"mode": "embedded",
+ "metadata_server": "P2PHANDSHAKE",
+ "master_server_address": "mooncake-master-store.mooncake.svc.cluster.local:50051",
+ "global_segment_size": "80GB",
+ "local_buffer_size": "4GB",
+ "protocol": "rdma"}`},
+{id:'odh',name:'ODH LLMInferenceService',src:'opendatahub-io/kserve docs/samples/llmisvc/kv-cache-offloading',
+ text:'One field on the resource. <code>cpu</code> is a Kubernetes quantity. <code>evictionPolicy</code> is lru (default) or arc. <code>secondary</code> is an ordered list; today only <code>fileSystem</code> with <code>emptyDir</code> or <code>pvc</code>. The same field works under <code>spec.prefill</code> for prefill/decode split. Set the memory limit to cover the CPU tier yourself.',
+ code:`apiVersion: serving.kserve.io/v1alpha2
+kind: LLMInferenceService
+metadata:
+  name: qwen2-7b-kv-cache-offloading
+spec:
+  model:
+    uri: hf://Qwen/Qwen2.5-7B-Instruct
+    name: Qwen/Qwen2.5-7B-Instruct
+  router:
+    scheduler: {}
+    route: {}
+    gateway: {}
+  template:
+    containers:
+    - name: main
+      resources:
+        limits: {cpu: "8", memory: 74Gi, nvidia.com/gpu: "1"}
+        requests: {cpu: "4", memory: 42Gi, nvidia.com/gpu: "1"}
+  kvCacheOffloading:
+    cpu: "10Gi"
+    evictionPolicy: lru
+    secondary:
+    - fileSystem:
+        emptyDir:
+          size: "100Gi"`},
+{id:'odhgen',name:'ODH: what the controller writes',src:'opendatahub-io/kserve workload_kvcache.go',
+ text:'From the resource above the controller builds this JSON and passes it in <code>KSERVE_KV_TRANSFER_ARGS</code>. Secondary tier <i>i</i> is mounted at <code>/mnt/kv-cache-&lt;i&gt;</code>. An emptyDir tier also gets an ephemeral-storage request of the same size. A <code>pvc.spec</code> tier gets a PVC evictor sidecar; a shared <code>pvc.ref</code> tier gets an evictor Deployment.',
+ code:`{"kv_connector":"OffloadingConnector",
+ "kv_role":"kv_both",
+ "kv_connector_extra_config":{
+   "spec_name":"TieringOffloadingSpec",
+   "cpu_bytes_to_use":10737418240,
+   "eviction_policy":"lru",
+   "secondary_tiers":[
+     {"type":"fs","root_dir":"/mnt/kv-cache-0"}]}}
+# /dev/shm sizeLimit grows by 10Gi x 120% = 12Gi`}
+];
+
+const METRICS=[
+ ['vllm:kv_offload_store_bytes_total','Bytes written to the offload tiers. Above zero after a burst means stores work.'],
+ ['vllm:kv_offload_load_bytes_total','Bytes loaded back to the GPU. Above zero means hits are being served from offload.'],
+ ['vllm:external_prefix_cache_queries_total','Prompt tokens looked up in the offload tiers.'],
+ ['vllm:external_prefix_cache_hits_total','Of those, tokens found. Hits ÷ queries is your offload hit rate.'],
+ ['vllm:kv_offload_cpu_cache_resident_perc','How full the CPU tier is. 1.0 means every chunk slot holds KV.'],
+ ['vllm:kv_offload_cpu_cache_usage_perc','Not fullness: the share of chunks pinned by transfers in flight. Near 1.0 for long means stores may be dropped.'],
+ ['vllm:kv_offload_cpu_chunk_evictions_total','Chunks evicted for room, split by whether anyone ever used them.'],
+ ['vllm:kv_offload_allocation_failure_total','Stores that could not get CPU space.'],
+ ['vllm:kv_offload_tiering_*','Per secondary tier: chunk queries, chunk hits, bytes read and written.'],
+ ['vllm:kv_offload_config_info','Labels with the CPU tier\'s chunk count and size in tokens, useful for sizing the router.']
+];
+
+const GOTCHAS=[
+ ['GiB, not GB','<code>--kv-offloading-size 100</code> is 100 GiB, summed over tensor-parallel ranks. <code>cpu_bytes_to_use</code> is in bytes, also the total.'],
+ ['The CPU tier is pod memory','The native CPU tier is pinned host memory in <code>/dev/shm</code>. Raise the pod memory limit and the shm size limit with it, or the pod is killed.'],
+ ['Same hashes on every pod','Sharing a storage tier needs identical block keys. vLLM\'s default hash uses a fixed seed, but the xxhash options need the same <code>PYTHONHASHSEED</code> everywhere. The llm-d guides set it on every pod anyway (42, 123, 0), and Mooncake requires it.'],
+ ['The fs tier never deletes','vLLM writes files but does not evict them. On a PVC, run the PVC evictor (cleans from 85% full down to 70%) or use storage that expires old files.'],
+ ['Size the router with the tier','With the approximate path, <code>lruCapacityPerServer</code> must match the CPU tier, or the router believes pods hold more or less than they do.'],
+ ['Bigger blocks, fewer hits','Larger <code>block_size</code> (256 to 512 tokens) makes storage I/O efficient but a hit needs a longer shared prefix.']
+];
+
+const UD=[
+ ['How you turn it on','<code>--kv-transfer-config</code> JSON or <code>--kv-offloading-size</code> on vLLM; the llm-d guide ships kustomize overlays per connector and variant.','<code>spec.kvCacheOffloading</code> on the <code>LLMInferenceService</code>; the controller writes the JSON.'],
+ ['Connectors','Native OffloadingConnector, LMCache, Mooncake Store; SGLang HiCache on the SGLang path.','Native OffloadingConnector only, through the field. Others by passing your own arguments.'],
+ ['CPU tier','<code>cpu_bytes_to_use</code>; you size <code>/dev/shm</code> and memory.','<code>cpu</code> quantity; controller adds 120% of it to <code>/dev/shm</code>; you set the memory limit.'],
+ ['Secondary tiers','fs, obj, p2p or custom, in any order.','<code>fileSystem</code> only: <code>emptyDir</code>, per-pod <code>pvc.spec</code>, or shared <code>pvc.ref</code>.'],
+ ['Cleaning up storage','Deploy the PVC evictor from llm-d-kv-cache yourself.','Added for PVC tiers: a sidecar for <code>pvc.spec</code>, a Deployment for <code>pvc.ref</code>.'],
+ ['Router','Tiered guide: two approximate producers and scorers for GPU and CPU; precise producer with tier weights when you use KV events.','Default router config is unchanged by offloading: approximate producer, affinity filter and token-load scorer.'],
+ ['Prefill/decode split','Configure each role\'s vLLM args.','<code>spec.prefill.kvCacheOffloading</code> configures the prefill pods.']
+];
+
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const NS='http://www.w3.org/2000/svg';
+const reduce=!!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+let codeN=0;
+function code(title,y){const id='code'+(++codeN);return '<div class="codehead"><span>'+title+'</span><button class="copy" type="button" data-copy="'+id+'">Copy</button></div><pre id="'+id+'">'+esc(y)+'</pre>';}
+document.addEventListener('click',e=>{const b=e.target.closest('button.copy[data-copy]');if(!b)return;const pre=$(b.dataset.copy);if(!pre)return;
+ const done=()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1400);};
+ if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(pre.textContent).then(done,()=>{});});
+function seg(id,fn){const g=$(id);const bs=[...g.querySelectorAll('button')];
+ bs.forEach(b=>b.addEventListener('click',()=>{bs.forEach(x=>x.setAttribute('aria-checked',x===b?'true':'false'));fn(b.dataset.m);}));
+ const on=bs.find(b=>b.getAttribute('aria-checked')==='true')||bs[0];fn(on.dataset.m);}
+const COL={A:'#ff2e7e',B:'#7fb6c8',C:'#f5a623'};
+
+/* theme */
+(()=>{const b=$('theme'),r=document.documentElement;const set=t=>{r.dataset.theme=t;b.textContent=t==='dark'?'Light':'Dark';};
+ b.addEventListener('click',()=>set(r.dataset.theme==='dark'?'light':'dark'));set(r.dataset.theme||'dark');})();
+
+/* hero chunks */
+(()=>{const g=$('hblk');const fill=[['A','A','B','C','A','B','C','A'],['A','B','C','A','B','C',null,null,'A','B','C',null],['A','B','C','A','B','C','A','B','C','A',null,'B','C','A','B',null]];
+ const xs=[28,263,498];let h='';
+ fill.forEach((arr,t)=>arr.forEach((k,i)=>{const x=xs[t]+(i%4)*40,y=104+Math.floor(i/4)*34;
+  h+='<rect x="'+x+'" y="'+y+'" width="34" height="26" rx="5" fill="'+(k?COL[k]:'var(--line)')+'" opacity="'+(k?1:.5)+'"/>';}));
+ g.innerHTML=h;})();
+
+/* 1. building blocks */
+(()=>{const box=$('blk'),d=$('blkd');
+ BLOCKS.forEach((b,i)=>{const t=document.createElement('button');t.type='button';t.setAttribute('role','tab');t.id='blk'+i;t.className=b.layer;
+  t.innerHTML='<i>'+(i+1)+'</i>'+b.name+'<small>'+b.sub+'</small><em>'+b.lt+'</em>';
+  t.addEventListener('click',()=>show(i));box.appendChild(t);});
+ function show(i){const b=BLOCKS[i];[...box.children].forEach((x,j)=>x.setAttribute('aria-selected',j===i?'true':'false'));
+  d.setAttribute('aria-labelledby','blk'+i);
+  d.innerHTML='<span class="tag '+b.layer+'">'+b.lt+'</span><span class="tag">block '+(i+1)+' of '+BLOCKS.length+'</span><h3 style="margin-top:8px">'+b.name+'</h3><p>'+b.what+'</p>'+
+  '<div class="two"><div><h4>Upstream vLLM and llm-d</h4><p>'+b.up+'</p><h4>Downstream Open Data Hub</h4><p>'+b.dn+'</p>'+
+  (i<BLOCKS.length-1?'<button class="btn" type="button" id="blknext" style="margin-top:8px">Next block: '+BLOCKS[i+1].name+'</button>':'<a class="btn p" href="#tiers" style="margin-top:8px">Now watch the tiers</a>')+
+  '</div><div>'+code(b.yt,b.yaml)+'</div></div>';
+  const n=$('blknext');if(n)n.addEventListener('click',()=>{show(i+1);box.children[i+1].focus();});}
+ show(0);})();
+
+/* 2. tier animation */
+const TIERSIM=(()=>{
+ const CAP={gpu:8,cpu:12,fs:18};
+ const ids=(r,a,b)=>{const o=[];for(let i=a;i<=b;i++)o.push(r+i);return o;};
+ const req=id=>id[0],idx=id=>+id.slice(1);
+ function evict(slots,need,keep,age){
+  const free=slots.filter(x=>!x).length;let n=need-free;const out=[];if(n<=0)return out;
+  const cand=slots.filter(x=>x&&req(x)!==keep).sort((a,b)=>(age.indexOf(req(a))-age.indexOf(req(b)))||(idx(b)-idx(a)));
+  for(const x of cand){if(n<=0)break;slots[slots.indexOf(x)]=null;out.push(x);n--;}
+  return out;}
+ function add(slots,list){list.forEach(x=>{if(slots.includes(x))return;const i=slots.indexOf(null);if(i>=0)slots[i]=x;else slots.push(x);});}
+ function snap(s){return{gpu:s.gpu.slice(),cpu:s.cpu.slice(),fs:s.fs.slice()};}
+ function run(cpuOn,fsOn){
+  fsOn=cpuOn&&fsOn;
+  const s={gpu:Array(CAP.gpu).fill(null),cpu:Array(CAP.cpu).fill(null),fs:Array(CAP.fs).fill(null)};
+  const steps=[];
+  const push=(o)=>steps.push(Object.assign(snap(s),o));
+  const ev=(parts)=>parts.filter(Boolean).join(' · ');
+  push({name:'Layout',active:null,hits:[],stat:'',
+   title:cpuOn?(fsOn?'Three tiers on one pod':'GPU plus a CPU tier'):'Offloading off',
+   text:cpuOn?(fsOn?'This pod runs <code>TieringOffloadingSpec</code>: the CPU tier is primary and the only one that touches the GPU; the fs tier sits behind it. Turn off the storage tier to get the default <code>CPUOffloadingSpec</code>.':'This pod runs the default <code>CPUOffloadingSpec</code>: one CPU tier in pinned host memory.'):'This is plain vLLM prefix caching. Cached blocks live only in GPU memory, and once they are evicted they are gone.',
+   ev:''});
+  // A prefills
+  const A6=ids('A',1,6);add(s.gpu,A6);if(cpuOn)add(s.cpu,A6);if(fsOn)add(s.fs,A6);
+  push({name:'A prefills',active:'A',hits:[],stat:'Computed 6 chunks on the GPU',
+   title:'Conversation A sends a 6-chunk prompt',
+   text:'The GPU computes all six chunks. '+(cpuOn?'With the default <code>store_trigger: on_compute</code>, each finished chunk is queued for a copy to CPU memory, and the copies start at the beginning of the next step, overlapping with compute. Nothing waits for the GPU to run out of room. ':'')+(fsOn?'When a chunk lands in CPU, the tiering manager cascades it to the fs tier, where background threads write it as <code>&lt;hash&gt;.bin</code> under <code>root_dir</code>.':''),
+   ev:ev(['BlockStored ×6 medium=GPU',cpuOn&&'BlockStored ×6 medium=CPU',fsOn&&'BlockStored ×6 medium=STORAGE (with enable_kv_events)'])});
+  // B
+  let age=['A'];const B5=ids('B',1,5);
+  const gB=evict(s.gpu,5,'B',age);add(s.gpu,B5);let cB=[];if(cpuOn){cB=evict(s.cpu,5,'B',age);add(s.cpu,B5);}if(fsOn)add(s.fs,B5);
+  push({name:'B arrives',active:'B',hits:[],stat:'Computed 5 chunks · GPU freed '+gB.join(', '),
+   title:'B needs room, so the GPU frees A, tail first',
+   text:'A has finished, so its blocks are cached but free. B\'s 5-chunk prompt needs space, and vLLM frees a finished request\'s blocks from the tail: '+gB.join(', ')+'. '+(cpuOn?'Nothing is lost: copies are already in the CPU tier, and B is copied there too ('+s.cpu.filter(Boolean).length+' of '+CAP.cpu+' slots).':'Those chunks are gone. If A comes back, they have to be computed again.'),
+   ev:ev(['BlockRemoved ×'+gB.length+' medium=GPU','BlockStored ×5 medium=GPU',cpuOn&&'BlockStored ×5 medium=CPU',fsOn&&'BlockStored ×5 medium=STORAGE'])});
+  // C
+  age=['A','B'];const C5=ids('C',1,5);
+  const gC=evict(s.gpu,5,'C',age);add(s.gpu,C5);let cC=[];if(cpuOn){cC=evict(s.cpu,5,'C',age);add(s.cpu,C5);}if(fsOn)add(s.fs,C5);
+  push({name:'C arrives',active:'C',hits:[],stat:'Computed 5 chunks · GPU freed '+gC.join(', ')+(cC.length?' · CPU evicted '+cC.join(', '):''),
+   title:cpuOn?'C arrives and the CPU tier fills up too':'C arrives and pushes out the rest of A',
+   text:'The GPU frees A\'s last chunks and then B\'s tail: '+gC.join(', ')+'. '+(cpuOn?'The CPU tier is full as well. Its LRU policy evicts chunks that no running request holds, oldest request first and tail before head: '+cC.join(', ')+'. '+(fsOn?'They are still on storage.':'Without a storage tier, '+cC.join(', ')+' now exist nowhere.'):''),
+   ev:ev(['BlockRemoved ×'+gC.length+' medium=GPU','BlockStored ×5 medium=GPU',cpuOn&&('BlockRemoved ×'+cC.length+' medium=CPU'),cpuOn&&'BlockStored ×5 medium=CPU',fsOn&&'BlockStored ×5 medium=STORAGE'])});
+  // A returns: lookup and promotion
+  age=['B','C','A'];const A8=ids('A',1,8);
+  let gpuHit=0;while(gpuHit<8&&s.gpu.includes(A8[gpuHit]))gpuHit++;
+  const cpuHits=[],stHits=[];
+  for(let i=gpuHit;i<6;i++){const k=A8[i];if(cpuOn&&s.cpu.includes(k))cpuHits.push(k);else if(fsOn&&s.fs.includes(k))stHits.push(k);else break;}
+  let prom=[],cP=[],promFail=false;
+  if(stHits.length){const free=s.cpu.filter(x=>!x).length+s.cpu.filter(x=>x&&req(x)!=='A').length;
+   if(free>=stHits.length){cP=evict(s.cpu,stHits.length,'A',age);add(s.cpu,stHits);prom=stHits.slice();}else promFail=true;}
+  const hitAll=cpuHits.concat(prom);
+  push({name:'A comes back',active:'A',hits:hitAll,stat:'GPU prefix hits: '+gpuHit+' · CPU hits: '+cpuHits.length+' · promoted from storage: '+prom.length+(cP.length?' · CPU evicted '+cP.join(', '):''),
+   title:'A returns with its next turn: the same 6 chunks plus 2 new ones',
+   text:'vLLM checks its GPU prefix cache first: nothing of A is left. '+(cpuOn?'Then the connector looks up the following chunks one at a time. ':'')+
+    (!cpuOn?'With no offload tier, every chunk of A has to be computed again.':
+     fsOn?cpuHits.join(' and ')+' are hits in CPU. '+stHits.join(', ')+' are only on storage, so the lookup reports them as pending and the request waits while they are promoted into CPU. To make room, the CPU evicts '+cP.join(', ')+', which no running request holds. Promotion is all or nothing: had the CPU been unable to take all '+stHits.length+', A would recompute them.':
+     cpuHits.join(' and ')+' are hits in CPU. A3 is a miss, and the lookup stops at the first miss, so only '+cpuHits.length+' chunks can be loaded.'),
+   ev:ev([fsOn&&'BlockStored ×'+prom.length+' medium=CPU (promotion)',cP.length&&('BlockRemoved ×'+cP.length+' medium=CPU')])||'No events yet: lookups do not publish anything.'});
+  // load and compute
+  const loaded=hitAll.slice();const computed=A8.filter(k=>!loaded.includes(k));
+  const gA=evict(s.gpu,8,'A',age);add(s.gpu,A8);
+  let cA=[];const toStore=cpuOn?computed.filter(k=>!s.cpu.includes(k)):[];if(cpuOn){cA=evict(s.cpu,toStore.length,'A',age);add(s.cpu,toStore);}
+  if(fsOn)add(s.fs,toStore);
+  const summary=cpuOn?(fsOn?'With CPU and storage: '+computed.length+' of 8 chunks computed.':'With CPU only: '+computed.length+' of 8 chunks computed. Turn on the storage tier to compare.'):'No offload: all 8 chunks computed. Turn on the CPU tier to compare.';
+  push({name:'Load and finish',active:'A',hits:loaded,stat:'Loaded '+loaded.length+' chunks from CPU · computed '+computed.length+' of 8 on the GPU',
+   title:loaded.length?'Load the hits, compute only the rest':'Compute everything again',
+   text:'The GPU frees B\'s and C\'s cached blocks to fit A. '+(loaded.length?'The '+loaded.length+' hit chunks are copied from CPU to GPU by DMA, and only '+computed.join(', ')+' are computed. ':'')+(cpuOn?'The newly computed chunks are stored to CPU'+(cA.length?' (evicting '+cA.join(', ')+')':'')+(fsOn?' and cascaded to storage':'')+'. ':'')+'<b>'+summary+'</b>',
+   ev:ev(['BlockRemoved ×'+gA.length+' medium=GPU','BlockStored ×8 medium=GPU',cpuOn&&toStore.length&&('BlockStored ×'+toStore.length+' medium=CPU'),cA.length&&('BlockRemoved ×'+cA.length+' medium=CPU'),fsOn&&toStore.length&&('BlockStored ×'+toStore.length+' medium=STORAGE')])});
+  return steps;}
+ return{run,CAP};})();
+
+(()=>{const svg=$('tsvg');if(!svg)return;const CAP=TIERSIM.CAP;
+ const P={gpu:{x:20,w:210,cols:4,t:'GPU HBM',s:'8 chunks'},cpu:{x:270,w:320,cols:6,t:'CPU DRAM',s:'primary tier, 12 chunks'},fs:{x:630,w:330,cols:6,t:'Storage (fs)',s:'secondary tier, shared PVC or NVMe'}};
+ const CW=44,CH=30,GAP=6,Y0=78;
+ const pos=(t,i)=>[P[t].x+14+(i%P[t].cols)*(CW+GAP),Y0+58+Math.floor(i/P[t].cols)*(CH+GAP)];
+ let h='';
+ ['A','B','C'].forEach((r,i)=>{h+='<rect class="req" id="rq'+r+'" x="'+(20+i*150)+'" y="14" width="136" height="40" rx="10"/><text class="th" x="'+(36+i*150)+'" y="39">Conversation '+r+'</text>';});
+ h+='<text class="ts" x="480" y="32">active request</text><text class="ts" x="480" y="48">lights up here</text>';
+ Object.keys(P).forEach(t=>{const p=P[t];h+='<rect class="pan" id="pan'+t+'" x="'+p.x+'" y="'+Y0+'" width="'+p.w+'" height="'+(t==='gpu'?150:200)+'" rx="14"/><text class="th" x="'+(p.x+14)+'" y="'+(Y0+24)+'">'+p.t+'</text><text class="ts" x="'+(p.x+14)+'" y="'+(Y0+42)+'">'+p.s+'</text>';
+  for(let i=0;i<CAP[t];i++){const [x,y]=pos(t,i);h+='<rect class="slot" x="'+x+'" y="'+y+'" width="'+CW+'" height="'+CH+'" rx="6"/>';}});
+ h+='<path class="ar" d="M230 150 H270"/><path class="ar" d="M590 150 H630"/>';
+ h+='<g id="tch"></g><text class="stat" id="tstat" x="20" y="320"></text><text class="ts" x="20" y="344">Pink A, blue B, amber C. An outlined chunk is a cache hit for the current request.</text>';
+ h+='<text class="ts" x="20" y="268">GPU eviction: finished requests, tail first</text><text class="ts" x="270" y="300">CPU eviction: LRU, unheld chunks first</text>';
+ svg.innerHTML=h;
+ const layer=$('tch');const els={};
+ let cur=0,steps=[],timer=null;
+ const cpuB=$('tcpu'),fsB=$('tfs');
+ function compute(){fsB.disabled=!cpuB.checked;steps=TIERSIM.run(cpuB.checked,fsB.checked);}
+ const where=(st,id)=>{for(const t of ['gpu','cpu','fs']){const i=st[t].indexOf(id);if(i>=0)return[t,i];}return null;};
+ function render(i,prevI){cur=i;const st=steps[i],prev=prevI!=null?steps[prevI]:null;
+  ['A','B','C'].forEach(r=>$('rq'+r).classList.toggle('on',st.active===r));
+  $('panfs').classList.toggle('off',!(cpuB.checked&&fsB.checked));$('pancpu').classList.toggle('off',!cpuB.checked);
+  const seen=new Set();
+  ['gpu','cpu','fs'].forEach(t=>st[t].forEach((id,k)=>{if(!id)return;const key=t+':'+id;seen.add(key);const [x,y]=pos(t,k);
+   let g=els[key];
+   if(!g){g=document.createElementNS(NS,'g');g.setAttribute('class','ch '+id[0]);
+    g.innerHTML='<rect width="'+CW+'" height="'+CH+'" rx="6" fill="'+COL[id[0]]+'"/><text x="'+CW/2+'" y="'+(CH/2+4)+'" text-anchor="middle">'+id+'</text>';
+    let o=null;
+    if(prev){if(t==='cpu'){const a=prev.gpu.indexOf(id),b=prev.fs.indexOf(id);if(st.gpu.includes(id)&&a>=0)o=pos('gpu',a);else if(a>=0)o=pos('gpu',a);else if(b>=0)o=pos('fs',b);else{const c=st.gpu.indexOf(id);if(c>=0)o=pos('gpu',c);}}
+     else if(t==='fs'){const a=st.cpu.indexOf(id);if(a>=0)o=pos('cpu',a);}
+     else if(t==='gpu'){const a=prev.cpu.indexOf(id);if(a>=0&&st.hits.includes(id))o=pos('cpu',a);}}
+    if(!o&&t!=='gpu'){const w2=where(st,id);if(w2&&w2[0]!==t)o=pos(w2[0],w2[1]);}
+    if(!o)o=[x,y-24];
+    g.style.transform='translate('+o[0]+'px,'+o[1]+'px)';g.style.opacity=reduce?'1':'0';
+    layer.appendChild(g);els[key]=g;g.getBoundingClientRect();}
+   g.classList.remove('gone');g.style.opacity='1';g.style.transform='translate('+x+'px,'+y+'px)';
+   g.classList.toggle('hit',t!=='fs'&&st.hits.includes(id)&&(t==='cpu'||i===steps.length-1));}));
+  Object.keys(els).forEach(k=>{if(seen.has(k))return;const g=els[k];delete els[k];g.classList.add('gone');setTimeout(()=>g.remove(),reduce?0:600);});
+  $('tstat').textContent=st.stat;
+  [...$('tsteps').children].forEach((b,j)=>b.setAttribute('aria-selected',j===i?'true':'false'));
+  $('tnarr').innerHTML='<h3>'+(i)+'. '+st.title+'</h3><p>'+st.text+'</p>'+(st.ev?'<div class="ev">KV events: '+esc(st.ev)+'</div>':'');}
+ function buildSteps(){const box=$('tsteps');box.innerHTML='';steps.forEach((s,i)=>{const b=document.createElement('button');b.type='button';b.setAttribute('role','tab');b.textContent=i+'. '+s.name;b.addEventListener('click',()=>{stop();go(i);});box.appendChild(b);});}
+ function go(i){const p=cur;render(i,Math.abs(i-p)===1?p:(i>0?i-1:null));}
+ function stop(){if(timer){clearInterval(timer);timer=null;}$('tplay').textContent='Play';}
+ function play(){if(timer){stop();return;}if(cur>=steps.length-1){Object.keys(els).forEach(k=>{els[k].remove();delete els[k];});render(0,null);}
+  $('tplay').textContent='Pause';timer=setInterval(()=>{if(cur>=steps.length-1){stop();return;}go(cur+1);},reduce?2500:3400);}
+ $('tplay').addEventListener('click',play);
+ $('tnext').addEventListener('click',()=>{stop();if(cur<steps.length-1)go(cur+1);});
+ $('tprev').addEventListener('click',()=>{stop();if(cur>0)go(cur-1);});
+ const re=()=>{stop();compute();Object.keys(els).forEach(k=>{els[k].remove();delete els[k];});buildSteps();render(Math.min(cur,steps.length-1),null);};
+ cpuB.addEventListener('change',re);fsB.addEventListener('change',re);
+ compute();buildSteps();render(0,null);
+ if(location.hash==='#tiers'&&!reduce)setTimeout(play,700);
+ window.addEventListener('hashchange',()=>{if(location.hash==='#tiers'&&!timer&&!reduce)play();});
+})();
+
+/* 3. sizing */
+(()=>{const m=$('szm'),c=$('szc'),s=$('szs');if(!m)return;
+ MODELS.forEach(x=>{const o=document.createElement('option');o.value=x.id;o.textContent=x.name;m.appendChild(o);});
+ const fmt=n=>n>=1e6?(n/1e6).toFixed(n>=1e7?0:1)+' M':n>=1e3?Math.round(n/1e3).toLocaleString('en-US')+' K':String(Math.round(n));
+ function upd(){const x=MODELS.find(y=>y.id===m.value);const kvb=2*x.l*x.h*x.d*2;const gib=+c.value,tib=+s.value;
+  const bytes=gib*2**30,tok=bytes/kvb,conv=tok/50600,lru=Math.floor(bytes/(64*kvb)),stok=tib*2**40/kvb;
+  $('szcv').textContent=gib+' GiB';$('szsv').textContent=tib?tib+' TiB':'none';
+  $('szout').innerHTML='<h4>'+esc(x.name)+': '+(kvb/1024)+' KiB of KV per token</h4><p class="note">2 × '+x.l+' layers × '+x.h+' KV heads × '+x.d+' head dim × 2 bytes</p>'+
+  '<div class="out" style="margin-top:12px"><div><b>'+fmt(tok)+'</b><span>tokens fit in the CPU tier</span></div>'+
+  '<div><b>'+Math.floor(conv).toLocaleString('en-US')+'</b><span>50,600-token conversations kept in CPU</span></div>'+
+  '<div><b>'+lru.toLocaleString('en-US')+'</b><span><code>lruCapacityPerServer</code> for the router\'s CPU index (64-token blocks)</span></div>'+
+  '<div><b>'+(tib?fmt(stok):'0')+'</b><span>tokens on '+(tib?tib+' TiB of':'no')+' storage</span></div></div>'+
+  '<h4 style="margin-top:14px">What the pod needs</h4><p><b>Upstream:</b> <code>cpu_bytes_to_use: '+bytes.toLocaleString('en-US').replace(/,/g,'')+'</code>. The tier sits in <code>/dev/shm</code>, so the memory limit must be above '+gib+' GiB plus vLLM\'s own use (the llm-d guide pairs 300 GiB with a 400Gi limit).</p>'+
+  '<p><b>Open Data Hub:</b> <code>kvCacheOffloading.cpu: "'+gib+'Gi"</code>. The controller adds '+(Math.round(gib*1.2*10)/10)+' GiB (120%) to <code>/dev/shm</code>; you raise the memory limit.</p>';}
+ [m,c,s].forEach(e=>e.addEventListener('input',upd));upd();})();
+
+/* 4. benchmark */
+(()=>{const body=$('bbody');if(!body)return;
+ $('xover').innerHTML=XOVER.map(r=>'<tr><td data-l="Model">'+r[0]+'</td><td data-l="Prefill">'+r[1]+'</td><td data-l="NVMe">'+r[2]+'</td><td data-l="CephFS">'+r[3]+'</td></tr>').join('');
+ seg('bmodel',k=>{const b=BENCH[k];const mx=Math.max(...b.rows.map(r=>r[1]));const best=b.rows.reduce((a,r)=>r[1]>a?r[1]:a,0);
+  body.innerHTML='<p class="note" style="margin-top:14px">'+esc(b.name)+' · '+esc(b.hw)+' · requests per second</p><div class="bars">'+
+  b.rows.map((r,i)=>'<div class="bar'+(i===0?' base':r[1]===best?' best':'')+'"><span>'+r[0]+'</span><div class="tr"><div class="fl" style="width:'+Math.max(4,r[1]/mx*100)+'%"></div><span class="v">'+r[1].toFixed(2)+' req/s'+(r[2]?' · '+r[2]:'')+'</span></div></div>').join('')+
+  '</div><div class="two" style="margin-top:16px"><div class="panel"><h4>Time to first token</h4><p>'+b.ttft+'</p></div><div class="panel"><h4>What it means</h4><p>'+b.note+'</p></div></div>';});})();
+
+/* 5. router scorer */
+(()=>{const grid=$('rgrid'),out=$('rout'),pre=$('rpre');if(!grid)return;
+ let pods=RPRESETS[0].pods.map(p=>p.slice());
+ RPRESETS.forEach((p,i)=>{const b=document.createElement('button');b.type='button';b.setAttribute('role','radio');b.setAttribute('aria-checked',i===0?'true':'false');
+  b.innerHTML=p.name+'<small>'+p.sub+'</small>';b.addEventListener('click',()=>{[...pre.children].forEach(x=>x.setAttribute('aria-checked',x===b?'true':'false'));pods=p.pods.map(q=>q.slice());draw();});pre.appendChild(b);});
+ function score(p){let sum=0,n=0;for(const t of p){if(!t)break;sum+=TIERS[t].w;n++;}return{sum:Math.round(sum*1000)/1000,n,s:sum/p.length};}
+ function draw(){let h='<div class="rg"><span></span>'+[1,2,3,4,5,6,7,8].map(i=>'<span class="hd">block '+i+'</span>').join('')+'</div>';
+  pods.forEach((p,pi)=>{const sc=score(p);h+='<div class="rg"><b>pod '+'ABC'[pi]+'</b>'+p.map((t,bi)=>'<button type="button" class="t'+t+(t&&bi>=sc.n?' dead':'')+'" style="background:'+(t?TIERS[t].c:'')+'" data-p="'+pi+'" data-b="'+bi+'" aria-label="pod '+'ABC'[pi]+' block '+(bi+1)+': '+TIERS[t].n+'. Click to change">'+(t?TIERS[t].n:'none')+'</button>').join('')+'</div>';});
+  grid.innerHTML=h;
+  const res=pods.map((p,i)=>Object.assign(score(p),{pod:'ABC'[i]})).sort((a,b)=>b.s-a.s);const top=res[0].s;
+  out.innerHTML='<h4>Ranking</h4><div class="rk">'+res.map(r=>'<div class="row'+(r.s===top&&top>0?' win':'')+'"><b>pod '+r.pod+': '+r.s.toFixed(2)+'</b><span>'+r.n+' blocks in an unbroken run, weighted '+r.sum+' ÷ 8 blocks</span><div class="tr"><div class="fl" style="width:'+(r.s*100)+'%"></div></div></div>').join('')+'</div>'+
+  '<p class="note" style="margin-top:10px">Faded blocks are cached but come after a gap, so they do not count. This scorer is one input: the profile adds queue and KV utilization scores before the picker chooses.</p>';}
+ grid.addEventListener('click',e=>{const b=e.target.closest('button[data-p]');if(!b)return;const p=+b.dataset.p,i=+b.dataset.b;pods[p][i]=(pods[p][i]+1)%4;
+  [...pre.children].forEach(x=>x.setAttribute('aria-checked','false'));draw();const nb=grid.querySelector('button[data-p="'+p+'"][data-b="'+i+'"]');if(nb)nb.focus();});
+ draw();})();
+
+/* 6. config tabs */
+(()=>{const t=$('cfgt'),d=$('cfgd');if(!t)return;
+ CONFIGS.forEach((c,i)=>{const b=document.createElement('button');b.type='button';b.setAttribute('role','tab');b.id='cfg'+i;b.textContent=c.name;b.addEventListener('click',()=>show(i));t.appendChild(b);});
+ function show(i){const c=CONFIGS[i];[...t.children].forEach((x,j)=>x.setAttribute('aria-selected',j===i?'true':'false'));d.setAttribute('aria-labelledby','cfg'+i);
+  d.innerHTML='<p>'+c.text+'</p>'+code(c.name,c.code)+'<p class="note" style="margin-top:8px">Source: '+esc(c.src)+'</p>';}
+ show(0);})();
+
+/* 7. tables */
+(()=>{const m=$('mtab');if(m)m.innerHTML=METRICS.map(r=>'<tr><td data-l="Metric"><code>'+esc(r[0])+'</code></td><td data-l="Means">'+r[1]+'</td></tr>').join('');
+ const g=$('gotchas');if(g)g.innerHTML=GOTCHAS.map(r=>'<div class="card"><h3>'+r[0]+'</h3><p>'+r[1]+'</p></div>').join('');
+ const u=$('udtab');if(u)u.innerHTML=UD.map(r=>'<tr><td data-l="Topic"><b>'+r[0]+'</b></td><td data-l="Upstream">'+r[1]+'</td><td data-l="Downstream">'+r[2]+'</td></tr>').join('');})();
+
+}
+</script>
+</body>
+</html>
